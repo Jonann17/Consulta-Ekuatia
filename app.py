@@ -453,9 +453,21 @@ class VentanaSemiautomatica(VentanaProceso):
 #  Comprobador de tienda
 # =====================================================================
 class _Senales(QObject):
+    # cada señal lleva (nº de corrida, datos): si la ventana se cerró o empezó otra corrida, se descarta
     clasificado = pyqtSignal(object)
     listo = pyqtSignal(object)
-    error = pyqtSignal(str)
+    error = pyqtSignal(object)
+
+
+class ComboSinRueda(QComboBox):
+    """Combo que no cambia con la rueda del mouse (así, al bajar por una tabla larga, no se cambian
+    tiendas sin querer: la rueda mueve la tabla)."""
+
+    def wheelEvent(self, ev):  # noqa: N802
+        ev.ignore()
+
+
+SIN_ELEGIR = "⚠ elige la tienda"
 
 
 class DialogoRevision(QDialog):
@@ -463,7 +475,7 @@ class DialogoRevision(QDialog):
 
     SIN_DECIDIR = "(sin decidir)"
 
-    def __init__(self, padre, resultados, tiendas):
+    def __init__(self, padre, resultados, tiendas, previas: dict | None = None):
         super().__init__(padre)
         self.setWindowTitle(f"Revisar facturas dudosas — {NOMBRE}")
         self.resize(1100, 620)
@@ -495,8 +507,11 @@ class DialogoRevision(QDialog):
                 if col == 3:
                     item.setToolTip("\n".join(prods) + f"\n\n{r.motivo}")
                 self.tabla.setItem(fila, col, item)
-            combo = QComboBox()
+            combo = ComboSinRueda()
             combo.addItems(opciones)
+            antes = (previas or {}).get(f.cdc)
+            if antes in tiendas:
+                combo.setCurrentText(antes)  # lo que ya habías decidido para esta factura
             self.tabla.setCellWidget(fila, 6, combo)
         v.addWidget(self.tabla, 1)
         h = QHBoxLayout()
@@ -541,12 +556,14 @@ class VentanaTiendas(QMainWindow):
         self.principal = principal
         self.setWindowTitle(f"{self.titulo} — {NOMBRE}")
         self.resize(940, 860)
-        self.cancelar = threading.Event()
+        self.cancelar = threading.Event()  # la ventana principal lo marca al cerrar todo
         self.hilo: threading.Thread | None = None
         self.facturas: list = []
         self.campos: list[str] = list(tienda.CAMPOS_BASE)
         self.cfg = tienda.cargar_config()
         self.modelo = tienda.Modelo.cargar()
+        self.corrida = 0
+        self.decisiones_previas: dict[str, str] = {}
         self.senales = _Senales()
         self.senales.clasificado.connect(self._revisar)
         self.senales.listo.connect(self._listo)
@@ -568,6 +585,7 @@ class VentanaTiendas(QMainWindow):
         f = QFormLayout(g)
         self.tiendas = QLineEdit(", ".join(self.cfg.tiendas))
         self.tiendas.setToolTip("Nombres de las tiendas separados por coma. La primera es la Tienda 1.")
+        self._tiendas_antes = self._lista_tiendas()
         self.tiendas.editingFinished.connect(self._refrescar_tiendas)
         f.addRow("Tienda 1, Tienda 2:", self.tiendas)
         lay.addWidget(g)
@@ -692,11 +710,25 @@ class VentanaTiendas(QMainWindow):
         return out
 
     def _entrenar(self):
+        self._refrescar_tiendas()
+        falta = self._sin_elegir()
+        if falta and any(self.t_entrena.cellWidget(r, 0).currentText() == SIN_ELEGIR
+                         for r in range(self.t_entrena.rowCount())):
+            QMessageBox.warning(self, NOMBRE, falta)
+            return
         archivos = self._archivos_entrenamiento()
         if not archivos:
             QMessageBox.warning(self, NOMBRE, "Agrega al menos un archivo de este mes de cada tienda.")
             return
+        info_cols = []
         try:
+            for rutas in archivos.values():
+                for ruta in rutas:
+                    info: dict = {}
+                    tienda.leer_entrenamiento(ruta, info)
+                    if info.get("tipo") == "tabla":
+                        info_cols.append(f"• {os.path.basename(ruta)}: código = «{info['codigo'] or '—'}», "
+                                         f"descripción = «{info['descripcion'] or '—'}»")
             modelo = tienda.entrenar(archivos, self._lista_tiendas())
             ev = tienda.autoevaluar(archivos, self._lista_tiendas(), self.umbral.value() / 100)
         except Exception as e:  # noqa: BLE001
@@ -710,9 +742,23 @@ class VentanaTiendas(QMainWindow):
             pass
         prueba = ""
         if ev.get("probadas"):
-            prueba = (f"\n\nPrueba: separé {ev['probadas']} facturas que no usé para aprender y acerté "
-                      f"{ev['aciertos']} ({ev['aciertos'] / ev['probadas']:.0%}). De las que estaba seguro "
-                      f"({ev['seguras']}), acerté {ev['aciertos_seguros']}.")
+            prueba = (f"\n\nPrueba: separé {ev['probadas']} facturas que no usé para aprender (una de cada 5 de "
+                      f"cada tienda) y acerté {ev['aciertos']} ({ev['aciertos'] / ev['probadas']:.0%}).")
+            flojas = []
+            for t, d in ev.get("por_tienda", {}).items():
+                if not d["probadas"]:
+                    prueba += f"\n• {t}: muy pocas facturas para probar."
+                    continue
+                pct = d["aciertos"] / d["probadas"]
+                prueba += (f"\n• {t}: acerté {d['aciertos']} de {d['probadas']} ({pct:.0%}); de las que estaba "
+                           f"seguro ({d['seguras']}), acerté {d['aciertos_seguros']}.")
+                if pct < 0.8:
+                    flojas.append(t)
+            if flojas:
+                prueba += ("\n\n⚠ Todavía reconoce mal " + ", ".join(flojas) + ". Agrega más facturas de esa "
+                           "tienda; mientras tanto, revisa con cuidado las que te muestre como dudosas.")
+        if info_cols:
+            prueba += "\n\nColumnas que usé:\n" + "\n".join(info_cols)
         self._mostrar_modelo()
         QMessageBox.information(self, NOMBRE, "Aprendizaje listo.\n\n" + self.l_modelo.text() + prueba)
 
@@ -790,7 +836,7 @@ class VentanaTiendas(QMainWindow):
         return list(dict.fromkeys(ts)) or ["NY Store", "New York Performance"]
 
     def _combo(self, opciones, actual="", editable=False):
-        c = QComboBox()
+        c = ComboSinRueda()
         c.setEditable(editable)
         c.addItems(opciones)
         if actual:
@@ -799,7 +845,21 @@ class VentanaTiendas(QMainWindow):
                 c.setCurrentIndex(i)
             elif editable:
                 c.setEditText(actual)
+            else:
+                # no existe más: no se cambia en silencio a otra tienda, se pide elegir
+                c.insertItem(0, SIN_ELEGIR)
+                c.setCurrentIndex(0)
         return c
+
+    def _sin_elegir(self) -> str | None:
+        """Describe la primera tienda sin elegir en las tablas, o None."""
+        for tabla, col, donde in ((self.t_entrena, 0, "Aprender con este mes"), (self.t_reglas, 3, "Reglas"),
+                                  (self.t_mapa, 1, "Base de productos")):
+            for r in range(tabla.rowCount()):
+                w = tabla.cellWidget(r, col)
+                if w is not None and w.currentText() == SIN_ELEGIR:
+                    return f"En «{donde}», fila {r + 1}, la tienda ya no existe: elige a qué tienda corresponde."
+        return None
 
     def _fila_regla(self, regla=None):
         r = self.t_reglas.rowCount()
@@ -844,14 +904,26 @@ class VentanaTiendas(QMainWindow):
         self.t_reglas.selectRow(n)
 
     def _refrescar_tiendas(self):
-        ts = self._lista_tiendas()
-        for tabla, col in ((self.t_entrena, 0), (self.t_reglas, 3)):
+        antes, ts = self._tiendas_antes, self._lista_tiendas()
+        if ts == antes:
+            return
+        # Misma cantidad de tiendas: es un cambio de nombre (la Tienda 1 sigue siendo la Tienda 1).
+        # Se renombra en todas partes, también en lo aprendido. Si cambia la cantidad, las filas
+        # que apuntaban a una tienda que ya no existe quedan en «elige la tienda».
+        cambios = {a: n for a, n in zip(antes, ts) if a != n} if len(antes) == len(ts) else {}
+        for tabla, col, extra in ((self.t_entrena, 0, []), (self.t_reglas, 3, []), (self.t_mapa, 1, [tienda.IGNORAR])):
             for r in range(tabla.rowCount()):
                 actual = tabla.cellWidget(r, col).currentText()
-                tabla.setCellWidget(r, col, self._combo(ts, actual))
-        for r in range(self.t_mapa.rowCount()):
-            actual = self.t_mapa.cellWidget(r, 1).currentText()
-            self.t_mapa.setCellWidget(r, 1, self._combo([tienda.IGNORAR] + ts, actual))
+                tabla.setCellWidget(r, col, self._combo(extra + ts, cambios.get(actual, actual)))
+        if cambios and self.modelo is not None and set(self.modelo.tiendas) == set(antes):
+            self.modelo.renombrar(cambios)
+            try:
+                self.modelo.guardar()
+            except OSError:
+                pass
+            self._mostrar_modelo()
+        self.decisiones_previas = {c: cambios.get(t, t) for c, t in self.decisiones_previas.items()}
+        self._tiendas_antes = ts
 
     def _ver_valores(self):
         r = self.t_reglas.currentRow()
@@ -982,6 +1054,11 @@ class VentanaTiendas(QMainWindow):
                 self._cargar_reporte()
             if not self.facturas:
                 return
+        self._refrescar_tiendas()
+        falta = self._sin_elegir()
+        if falta:
+            QMessageBox.warning(self, NOMBRE, falta)
+            return
         cfg = self._config_actual()
         for i, r in enumerate(cfg.reglas, 1):
             err = tienda.validar_regla(r)
@@ -1013,48 +1090,63 @@ class VentanaTiendas(QMainWindow):
         self.b_abrir.setEnabled(False)
         self.estado.setText("Separando por tienda…")
         facturas, modelo = self.facturas, self.modelo
+        self.cancelar.clear()
+        self.corrida += 1
+        n = self.corrida
 
         def tarea():
             try:
                 productos = tienda.cargar_productos(cfg) if cfg.usar_productos else None
-                self.senales.clasificado.emit(tienda.clasificar_con_modelo(facturas, cfg, modelo, productos))
+                self.senales.clasificado.emit((n, tienda.clasificar_con_modelo(facturas, cfg, modelo, productos)))
             except Exception as e:  # noqa: BLE001
-                self.senales.error.emit(str(e))
+                self.senales.error.emit((n, str(e)))
 
         self.hilo = threading.Thread(target=tarea, daemon=True)
         self.hilo.start()
 
-    def _revisar(self, resultados):
+    def _revisar(self, datos):
+        n, resultados = datos
+        if n != self.corrida:
+            return  # corrida vieja (la ventana se cerró o se empezó otra)
         dudosas = [r for r in resultados if r.revisar]
-        manuales = 0
+        manuales, decisiones = 0, {}
         if dudosas:
-            dlg = DialogoRevision(self, dudosas, self.cfg.tiendas)
-            if dlg.exec() != QDialog.DialogCode.Accepted:
+            dlg = DialogoRevision(self, dudosas, self.cfg.tiendas, self.decisiones_previas)
+            if dlg.exec() != QDialog.DialogCode.Accepted or n != self.corrida:
                 self.b_comprobar.setEnabled(True)
                 self.estado.setText("Cancelado: no se generó el Excel.")
                 return
-            aprender = self.modelo if (self.c_aprender.isChecked() and self.modelo is not None) else None
-            manuales = tienda.aplicar_decisiones(resultados, dlg.decisiones(), aprender)
-            if aprender is not None and manuales:
-                try:
-                    self.modelo.guardar()
-                    self._mostrar_modelo()
-                except OSError:
-                    pass
+            decisiones = dlg.decisiones()
+            # se recuerdan por si el Excel no se puede guardar y hay que repetir
+            self.decisiones_previas.update(decisiones)
+            manuales = tienda.aplicar_decisiones(resultados, decisiones)
         salida, tiendas = self.salida.text(), self.cfg.tiendas
 
         def tarea():
             try:
                 tienda.escribir_salida(resultados, salida, tiendas)
-                self.senales.listo.emit((tienda.resumen(resultados, tiendas), len(dudosas), manuales))
+                self.senales.listo.emit((n, (tienda.resumen(resultados, tiendas), len(dudosas), manuales,
+                                             resultados, decisiones)))
             except Exception as e:  # noqa: BLE001
-                self.senales.error.emit(str(e))
+                self.senales.error.emit((n, str(e)))
 
         self.hilo = threading.Thread(target=tarea, daemon=True)
         self.hilo.start()
 
     def _listo(self, datos):
-        cuenta, dudosas, manuales = datos
+        n, (cuenta, dudosas, manuales, resultados, decisiones) = datos
+        if n != self.corrida:
+            return
+        # Se aprende recién cuando el Excel quedó guardado (cada CDC una sola vez).
+        if decisiones and self.c_aprender.isChecked() and self.modelo is not None:
+            antes = len(self.modelo.aprendidas)
+            tienda.aplicar_decisiones(resultados, decisiones, self.modelo)
+            if len(self.modelo.aprendidas) != antes:
+                try:
+                    self.modelo.guardar()
+                except OSError:
+                    pass
+                self._mostrar_modelo()
         self.b_comprobar.setEnabled(True)
         self.b_abrir.setEnabled(os.path.isfile(self.salida.text()))
         partes = " · ".join(f"{t}: {n}" for t, n in cuenta.items())
@@ -1066,15 +1158,33 @@ class VentanaTiendas(QMainWindow):
             texto += (f"\n{cuenta[tienda.SIN_DETERMINAR]} quedaron sin tienda: están en la hoja «Revisar a mano».")
         QMessageBox.information(self, NOMBRE, texto)
 
-    def _error(self, msg):
+    def _error(self, datos):
+        n, msg = datos
+        if n != self.corrida:
+            return
         self.b_comprobar.setEnabled(True)
         self.estado.setText("Error.")
-        QMessageBox.critical(self, NOMBRE, msg)
+        extra = ""
+        if self.decisiones_previas:
+            extra = "\n\nTus decisiones quedaron guardadas: al volver a tocar «Separar por tienda» aparecen ya elegidas."
+        if "Permission" in msg or "denegado" in msg.lower():
+            extra = "\n\n¿Está abierto el Excel de salida? Ciérralo y vuelve a intentar." + extra
+        QMessageBox.critical(self, NOMBRE, msg + extra)
 
     def ocupada(self) -> bool:
-        return bool(self.hilo and self.hilo.is_alive())
+        # desde que se toca «Separar» hasta que el Excel queda escrito (o falla)
+        return not self.b_comprobar.isEnabled() or bool(self.hilo and self.hilo.is_alive())
 
     def closeEvent(self, ev):
+        if self.ocupada():
+            if not self.cancelar.is_set():
+                r = QMessageBox.question(self, NOMBRE, "Todavía está separando por tienda. ¿Cerrar igual? "
+                                                       "No se va a generar el Excel.")
+                if r != QMessageBox.StandardButton.Yes:
+                    ev.ignore()
+                    return
+            self.corrida += 1  # lo que termine después se descarta
+            self.b_comprobar.setEnabled(True)
         try:
             tienda.guardar_config(self._config_actual())
         except OSError:

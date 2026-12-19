@@ -269,12 +269,33 @@ def _leer_tabla(ruta: str) -> tuple[list[str], list[tuple]]:
         muestra = [l for l in lineas[:50] if l.strip()]
         sep = max(",;\t|", key=lambda s: (sum(1 for l in muestra if s in l), sum(l.count(s) for l in muestra)))
         filas = [tuple(f) for f in csv.reader(lineas, delimiter=sep)]
-    # el encabezado es la primera fila con al menos 2 celdas con texto
-    for i, f in enumerate(filas):
-        if sum(1 for c in f if str(c or "").strip()) >= 2:
-            cab = [str(c or "").strip() for c in f]
-            return cab, filas[i + 1:]
-    raise ValueError("No se encontró la fila de encabezados en la base de productos.")
+    i = _fila_encabezado(filas)
+    if i is None:
+        raise ValueError(f"{p.name}: no se encontró la fila de encabezados.")
+    return [str(c or "").strip() for c in filas[i]], filas[i + 1:]
+
+
+def _es_numero(c) -> bool:
+    if isinstance(c, (int, float)):
+        return True
+    return bool(re.fullmatch(r"[\d.,\s/:-]+", str(c).strip()))
+
+
+def _fila_encabezado(filas: list[tuple]) -> int | None:
+    """Índice de la fila de encabezados.
+
+    Es la primera fila (de las 30 primeras) que tiene casi tantas celdas como
+    la fila más ancha y casi todo texto: así se saltan los títulos del reporte
+    («REPORTE DE VENTAS…», «Fecha: …») que suelen ir arriba.
+    """
+    llenas = [[c for c in f if str(c or "").strip()] for f in filas[:30]]
+    ancho = max((len(f) for f in llenas), default=0)
+    if ancho < 2:
+        return None
+    for i, f in enumerate(llenas):
+        if len(f) >= 2 and len(f) >= 0.7 * ancho and sum(not _es_numero(c) for c in f) >= 0.6 * len(f):
+            return i
+    return next((i for i, f in enumerate(llenas) if len(f) >= 2), None)
 
 
 def columnas_productos(ruta: str) -> list[str]:
@@ -651,6 +672,7 @@ _PALABRAS_VACIAS = {"DE", "DEL", "LA", "EL", "LOS", "LAS", "CON", "SIN", "PARA",
                     "PCS", "PZA", "CM", "MM", "ML", "KG", "GR", "LT", "NRO", "TALLE", "TALLA", "COLOR"}
 _TOPE_ITEM = 1.25      # evidencia máxima que aporta un solo ítem (evita exceso de confianza)
 _PESO_PALABRAS = 0.6   # las palabras pesan menos que el código exacto
+_ALFA = 10             # cuánto «pesa» la tasa general de un producto en una tienda con pocas facturas
 
 
 def _palabras(descripcion) -> set[str]:
@@ -664,6 +686,7 @@ class Modelo:
     por_codigo: dict[str, dict[str, int]] = field(default_factory=dict)       # código -> tienda -> nº facturas
     por_palabra: dict[str, dict[str, int]] = field(default_factory=dict)      # palabra -> tienda -> nº facturas
     nombres: dict[str, str] = field(default_factory=dict)                     # código -> descripción
+    aprendidas: list[str] = field(default_factory=list)                       # CDC ya aprendidos (sin duplicar)
 
     # ---------------------------------------------------------- persistir
     def a_json(self) -> str:
@@ -708,19 +731,31 @@ class Modelo:
 
     # ---------------------------------------------------------- predecir
     def _evidencia(self, cuentas: dict[str, int]) -> dict[str, float]:
-        """Log-probabilidad centrada por tienda para un código o palabra (suavizado de Laplace)."""
+        """Log-probabilidad centrada por tienda para un código o palabra.
+
+        La tasa de cada tienda es «en qué parte de sus facturas aparece», así la
+        tienda con más ventas no gana siempre. Una tienda que nunca lo vendió no
+        recibe una tasa fija inventada (eso favorecía a la tienda chica): se le
+        presta la tasa general del producto, con más peso cuantas menos
+        facturas tenga esa tienda. Así, que la tienda chica no lo haya vendido
+        en pocas facturas casi no cuenta, y un producto que solo vende la
+        tienda grande nunca empuja hacia la chica.
+        """
         k = len(self.tiendas)
-        # normaliza por el tamaño de cada tienda para que la tienda con más ventas no gane siempre
-        tasas = {t: (cuentas.get(t, 0) + 0.5) / (self.facturas.get(t, 0) + 1) for t in self.tiendas}
+        n_total = sum(self.facturas.get(t, 0) for t in self.tiendas)
+        general = (sum(cuentas.get(t, 0) for t in self.tiendas) + 0.5) / (n_total + 1)
+        tasas = {t: (cuentas.get(t, 0) + _ALFA * general) / (self.facturas.get(t, 0) + _ALFA) for t in self.tiendas}
         total = sum(tasas.values())
         logs = {t: math.log(tasas[t] / total) for t in self.tiendas}
         media = sum(logs.values()) / k
         return {t: logs[t] - media for t in self.tiendas}
 
     def predecir(self, items: list[dict]) -> tuple[dict[str, float], str]:
-        k = len(self.tiendas)
-        n_fact = sum(self.facturas.values())
-        puntaje = {t: math.log((self.facturas.get(t, 0) + 1) / (n_fact + k)) for t in self.tiendas}
+        # Sin preferencia previa por la tienda que más vende: la cantidad de
+        # facturas de entrenamiento de cada tienda no dice de qué tienda es ESTA
+        # factura, y si se usara, una factura sin productos conocidos saldría
+        # «segura» para la tienda grande sin ninguna evidencia.
+        puntaje = {t: 0.0 for t in self.tiendas}
         votos = {t: 0 for t in self.tiendas}
         conocidos = por_palabras = nuevos = 0
         for it in items:
@@ -758,8 +793,28 @@ class Modelo:
         if nuevos:
             partes.append(f"{nuevos} producto(s) nunca vistos")
         if not conocidos and not por_palabras:
-            partes = ["Ningún producto conocido: decide la proporción de ventas de cada tienda"]
+            partes = ["Ningún producto conocido: el robot no tiene cómo saber la tienda"]
         return probs, "; ".join(partes)
+
+    def evidencia_suficiente(self, items: list[dict]) -> bool:
+        """True si al menos un producto de la factura es conocido (por código o por descripción)."""
+        for it in items:
+            c = _clave_codigo(it.get("codigo"))
+            if c and c in self.por_codigo:
+                return True
+            if any(w in self.por_palabra and sum(self.por_palabra[w].values()) >= 2
+                   for w in _palabras(it.get("descripcion"))):
+                return True
+        return False
+
+    def renombrar(self, cambios: dict[str, str]):
+        """Cambia nombres de tiendas ({viejo: nuevo}) sin perder lo aprendido."""
+        f = lambda t: cambios.get(t, t)  # noqa: E731
+        self.tiendas = [f(t) for t in self.tiendas]
+        self.facturas = {f(t): n for t, n in self.facturas.items()}
+        for tabla in (self.por_codigo, self.por_palabra):
+            for clave, d in tabla.items():
+                tabla[clave] = {f(t): n for t, n in d.items()}
 
     def resumen(self) -> dict:
         exclusivos = {t: 0 for t in self.tiendas}
@@ -774,7 +829,57 @@ class Modelo:
                 "exclusivos": exclusivos, "compartidos": compartidos}
 
 
-def leer_entrenamiento(ruta: str) -> list[list[dict]]:
+_NO_PRODUCTO = ("CLIENTE", "CLI", "VENDEDOR", "PROVEEDOR", "PROV", "FACTURA", "FACT", "CAJERO", "CAJA",
+                "USUARIO", "SUCURSAL", "DEPOSITO", "MONEDA", "CUENTA", "COMPROBANTE", "TIMBRADO", "RUC",
+                "DOCUMENTO", "DOC", "POSTAL", "PAIS", "CIUDAD", "IVA", "IMPUESTO")
+
+
+def _palabras_cab(c: str) -> list[str]:
+    return re.findall(r"[A-Z0-9]+", _norm(c))
+
+
+def columnas_de_producto(cab: list[str]) -> tuple[int | None, int | None]:
+    """(columna del código de producto, columna de la descripción) de una tabla de ventas.
+
+    Compara sin acentos y por palabras, y descarta columnas que son de otra
+    cosa (Cod. Cliente, Descuento, Nro. Factura…).
+    """
+    def p_codigo(c):
+        w = _palabras_cab(c)
+        if not w or any(x in _NO_PRODUCTO for x in w):
+            return 0
+        es_cod = any(x.startswith("COD") or x in ("SKU", "REF", "REFERENCIA", "ID") for x in w)
+        if not es_cod:
+            return 0
+        puntos = 2
+        if any(x.startswith(("PROD", "ARTIC", "ITEM", "MERC")) for x in w):
+            puntos += 2
+        if any(x.startswith("BARR") or x in ("EAN", "GTIN") for x in w):
+            puntos -= 1  # código de barras: sirve, pero mejor el código interno
+        return puntos
+
+    def p_desc(c):
+        w = _palabras_cab(c)
+        if not w or any(x in _NO_PRODUCTO for x in w) or any(x.startswith(("DESCUENTO", "DCTO", "DTO")) for x in w):
+            return 0
+        if any(x.startswith("COD") or x in ("SKU", "REF", "ID") for x in w):
+            return 0
+        if any(x.startswith("DESC") for x in w):
+            return 3
+        if any(x.startswith(("PRODUCTO", "ARTICULO", "ITEM", "MERCADERIA")) or x in ("NOMBRE", "DETALLE", "CONCEPTO")
+               for x in w):
+            return 2
+        return 0
+
+    def mejor(f):
+        puntos = [(f(c), -i, i) for i, c in enumerate(cab) if c]
+        puntos = [x for x in puntos if x[0] > 0]
+        return max(puntos)[2] if puntos else None
+
+    return mejor(p_codigo), mejor(p_desc)
+
+
+def leer_entrenamiento(ruta: str, info: dict | None = None) -> list[list[dict]]:
     """Facturas (listas de ítems) de un archivo de entrenamiento.
 
     Acepta el Excel del proceso automático (hoja «Detalle»: una factura por
@@ -789,13 +894,22 @@ def leer_entrenamiento(ruta: str) -> list[list[dict]]:
         tiene_detalle = "Detalle" in wb.sheetnames
         wb.close()
         if tiene_detalle:
-            return [f.items for f in leer_reporte(ruta) if f.items and f.es_factura]
+            try:
+                facturas = leer_reporte(ruta)
+            except ValueError:
+                facturas = None  # una hoja «Detalle» que no es del proceso: se lee como tabla
+            if facturas is not None:
+                if info is not None:
+                    info.update(tipo="reporte", codigo="Código Producto", descripcion="Descripción")
+                return [f.items for f in facturas if f.items and f.es_factura]
     cab, filas = _leer_tabla(ruta)
-    up = [c.upper() for c in cab]
-    ic = next((i for i, c in enumerate(up) if "COD" in c), None)
-    idesc = next((i for i, c in enumerate(up) if "DESC" in c or "PRODUCTO" in c or "ARTIC" in c), None)
+    ic, idesc = columnas_de_producto(cab)
     if ic is None and idesc is None:
-        raise ValueError(f"{p.name}: no encontré una columna de código ni de descripción de producto.")
+        raise ValueError(f"{p.name}: no encontré una columna de código ni de descripción de producto "
+                         f"(columnas: {', '.join(c for c in cab if c)}).")
+    if info is not None:
+        info.update(tipo="tabla", codigo=cab[ic] if ic is not None else "",
+                    descripcion=cab[idesc] if idesc is not None else "")
     ventas = []
     for f in filas:
         cod = f[ic] if ic is not None and ic < len(f) else ""
@@ -820,23 +934,27 @@ def entrenar(archivos: dict[str, list[str]], tiendas: list[str]) -> Modelo:
 
 def autoevaluar(archivos: dict[str, list[str]], tiendas: list[str], umbral: float) -> dict:
     """Entrena con 4 de cada 5 facturas y prueba con la quinta (cuánto acierta)."""
-    datos = [(items, t) for t, rutas in archivos.items() for r in rutas for items in leer_entrenamiento(r)]
     modelo = Modelo(tiendas=list(tiendas))
     prueba = []
-    for i, (items, t) in enumerate(datos):
-        (prueba.append((items, t)) if i % 5 == 4 else modelo.agregar(items, t))
+    for t, rutas in archivos.items():
+        # una de cada 5 facturas DE CADA TIENDA queda para la prueba (así la tienda chica también se prueba)
+        for i, items in enumerate(items for r in rutas for items in leer_entrenamiento(r)):
+            (prueba.append((items, t)) if i % 5 == 4 else modelo.agregar(items, t))
     if not prueba or len(modelo.facturas) < 2:
         return {"probadas": 0}
-    aciertos = seguras = aciertos_seguros = 0
+    por_tienda = {t: {"probadas": 0, "aciertos": 0, "seguras": 0, "aciertos_seguros": 0} for t in tiendas}
     for items, t in prueba:
         probs, _ = modelo.predecir(items)
         mejor = max(probs, key=probs.get)
         ok = mejor == t
-        aciertos += ok
-        if probs[mejor] >= umbral:
-            seguras += 1
-            aciertos_seguros += ok
-    return {"probadas": len(prueba), "aciertos": aciertos, "seguras": seguras, "aciertos_seguros": aciertos_seguros}
+        segura = probs[mejor] >= umbral and modelo.evidencia_suficiente(items)
+        d = por_tienda.setdefault(t, {"probadas": 0, "aciertos": 0, "seguras": 0, "aciertos_seguros": 0})
+        d["probadas"] += 1
+        d["aciertos"] += ok
+        d["seguras"] += segura
+        d["aciertos_seguros"] += ok and segura
+    total = {k: sum(d[k] for d in por_tienda.values()) for k in ("probadas", "aciertos", "seguras", "aciertos_seguros")}
+    return {**total, "por_tienda": por_tienda}
 
 
 def clasificar_con_modelo(facturas: list[FacturaT], cfg: ConfigTiendas, modelo: Modelo | None,
@@ -860,7 +978,7 @@ def clasificar_con_modelo(facturas: list[FacturaT], cfg: ConfigTiendas, modelo: 
         probs, motivo = modelo.predecir(r.factura.items)
         mejor = max(probs, key=probs.get)
         r.probabilidades, r.sugerida, r.seguridad = probs, mejor, probs[mejor]
-        if probs[mejor] >= umbral:
+        if probs[mejor] >= umbral and modelo.evidencia_suficiente(r.factura.items):
             r.tienda, r.motivo = mejor, f"Aprendido ({probs[mejor]:.0%}): {motivo}"
         else:
             r.tienda, r.revisar = SIN_DETERMINAR, True
@@ -871,14 +989,20 @@ def clasificar_con_modelo(facturas: list[FacturaT], cfg: ConfigTiendas, modelo: 
 
 def aplicar_decisiones(resultados: list[Resultado], decisiones: dict[str, str],
                        modelo: Modelo | None = None) -> int:
-    """Aplica lo que la persona decidió a mano ({cdc: tienda}); opcionalmente lo aprende."""
+    """Aplica lo que la persona decidió a mano ({cdc: tienda}); opcionalmente lo aprende.
+
+    Cada CDC se aprende una sola vez aunque el mismo período se procese de nuevo.
+    """
     n = 0
+    ya = set(modelo.aprendidas) if modelo is not None else set()
     for r in resultados:
         t = decisiones.get(r.factura.cdc)
         if t and t != SIN_DETERMINAR:
             sug = f" (el robot sugería {r.sugerida} {r.seguridad:.0%})" if r.sugerida and r.seguridad else ""
             r.tienda, r.motivo, r.revisar = t, f"Decidido a mano{sug}", False
             n += 1
-            if modelo is not None and r.factura.items:
+            if modelo is not None and r.factura.items and r.factura.cdc not in ya:
                 modelo.agregar(r.factura.items, t)
+                modelo.aprendidas.append(r.factura.cdc)
+                ya.add(r.factura.cdc)
     return n
