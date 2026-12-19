@@ -4,10 +4,14 @@ name: Build y Release
 # - En cada push a main: si la versión de version.py todavía no tiene Release,
 #   compila el .exe y publica la Release vX.Y.Z con el .exe adjunto.
 #   La app instalada la detecta y ofrece actualizarse.
+# - Al subir una etiqueta de prueba (p. ej. v1.0.0-beta.1): publica una
+#   pre-release con el .exe para probar en Windows antes de fusionar.
+#   Las pre-releases no se ofrecen como actualización automática.
 on:
   pull_request:
   push:
     branches: [main]
+    tags: ["v*-*"]
   workflow_dispatch:
 
 permissions:
@@ -52,6 +56,16 @@ jobs:
         with:
           name: ConsultaEkuatia-${{ steps.ver.outputs.version }}
           path: dist/ConsultaEkuatia.exe
+
+      - name: Publicar pre-release de prueba
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/ConsultaEkuatia.exe --verify-tag --prerelease \
+            --title "Consulta e-Kuatia $GITHUB_REF_NAME (prueba)" \
+            --notes "Versión de prueba para Windows. Recomendado: probar primero con el rango 1 a 3. Si Windows SmartScreen avisa: *Más información* → *Ejecutar de todas formas*."
 
       - name: Publicar Release
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.ver.outputs.existe == 'false'
