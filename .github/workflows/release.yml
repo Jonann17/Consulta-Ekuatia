@@ -1,0 +1,64 @@
+name: Build y Release
+
+# - En cada pull request: compila el .exe y lo deja como artefacto para probarlo.
+# - En cada push a main: si la versión de version.py todavía no tiene Release,
+#   compila el .exe y publica la Release vX.Y.Z con el .exe adjunto.
+#   La app instalada la detecta y ofrece actualizarse.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Leer versión
+        id: ver
+        shell: bash
+        run: |
+          v=$(python -c "from version import __version__; print(__version__)")
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if gh release view "v$v" >/dev/null 2>&1; then
+            echo "existe=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "existe=false" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Probar el núcleo
+        run: python tests/test_core.py
+
+      - name: Compilar .exe
+        run: python -m PyInstaller --noconfirm --onefile --windowed --name ConsultaEkuatia app.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ConsultaEkuatia-${{ steps.ver.outputs.version }}
+          path: dist/ConsultaEkuatia.exe
+
+      - name: Publicar Release
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.ver.outputs.existe == 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="v${{ steps.ver.outputs.version }}"
+          gh release create "$v" dist/ConsultaEkuatia.exe \
+            --target "$GITHUB_SHA" --title "Consulta e-Kuatia $v" --generate-notes
