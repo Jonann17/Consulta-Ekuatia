@@ -81,6 +81,22 @@ def test_productos_que_apuntan_a_la_tienda_chica_no_se_asignan_a_la_grande():
     assert r.tienda != PF, (r.probabilidades, r.motivo)
 
 
+def test_productos_compartidos_mas_uno_nuevo_se_preguntan():
+    # SH5 lo venden las dos tiendas en proporción (25 de 2000 en NY, 1 de 50 en Performance): no dice
+    # nada. Una factura con SH5 y un producto nuevo no se puede asignar sola: el nuevo puede ser de
+    # cualquiera de las dos.
+    m = Modelo(tiendas=[NY, PF])
+    for i in range(2000):
+        m.agregar([it(f"N{i % 300}")] + ([it("SH5")] if i < 25 else []), NY)
+    for i in range(50):
+        m.agregar([it(f"P{i % 10}")] + ([it("SH5")] if i < 1 else []), PF)
+    for items in ([it("SH5"), it("PNEW")], [it("SH5"), it("PE1"), it("PE2"), it("PE3")], [it("SH5")]):
+        mejor, auto, d = m.decidir(items, 0.8)
+        assert not auto, (items, d["probs"], d["motivo"])
+    assert m.decidir([it("N1"), it("N2")], 0.8)[:2] == (NY, True)
+    assert m.decidir([it("P1"), it("P2")], 0.8)[:2] == (PF, True)
+
+
 def test_simulacion_pocos_errores_al_asignar_solo():
     import random
     rng = random.Random(7)
@@ -257,6 +273,72 @@ def test_hoja_detalle_que_no_es_del_proceso():
     ws.append(["00123", "ZAPATILLA RUNNING", 1])
     wb.save(p)
     assert tienda.leer_entrenamiento(p) == [[{"codigo": "00123", "descripcion": "ZAPATILLA RUNNING"}]]
+
+
+def test_hoja_de_ventas_y_no_el_resumen():
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "v.xlsx")
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Ventas"
+    ws.append(["VENTAS NOVIEMBRE"])
+    ws.append(["Fecha", "Nro. Factura", "Código", "Descripción", "Cantidad", "Precio", "Total"])
+    for i in range(6):
+        ws.append(["01/11", f"001-001-{i}", "00123" if i % 2 else "00124", "ZAPATILLA" if i % 2 else "MEDIAS", 1, 10, 10])
+    ws.append([None, None, None, "TOTAL GENERAL", 6, None, 60])
+    ws = wb.create_sheet("Resumen por artículo")
+    ws.append(["Código", "Descripción", "Marca", "Familia", "Cantidad", "Total Importe", "Total IVA", "Precio Promedio"])
+    ws.append(["00123", "ZAPATILLA", "X", "CALZADO", 3, 30, 3, 10])
+    ws.append(["00124", "MEDIAS", "X", "MEDIAS", 3, 30, 3, 10])
+    wb.save(p)
+    ventas = tienda.leer_entrenamiento(p)
+    assert len(ventas) == 6, ventas  # el detalle (sin la fila de total), no el resumen
+
+
+def test_base_de_productos_elige_hoja():
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "base.xlsx")
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Productos"
+    ws.append(["Código", "Descripción", "Tienda"])
+    ws.append(["P100", "BOTIN FUTBOL", "PERFORMANCE"])
+    ws = wb.create_sheet("Stock por sucursal")
+    ws.append(["Código", "Descripción", "Sucursal", "Marca", "Familia", "Stock", "Precio"])
+    ws.append(["P100", "BOTIN FUTBOL", "NY STORE", "X", "CALZADO", 2, 10])
+    wb.save(p)
+    assert tienda.hojas(p) == ["Productos", "Stock por sucursal"]
+    assert tienda.columnas_productos(p) == ["Código", "Descripción", "Tienda"]  # la primera, como en Excel
+    assert "Sucursal" in tienda.columnas_productos(p, "Stock por sucursal")
+    cfg = ConfigTiendas(tiendas=[NY, PF], productos_ruta=p, productos_hoja="Productos", productos_col_codigo="Código",
+                        productos_col_tienda="Tienda", productos_mapa={"PERFORMANCE": PF})
+    assert tienda.cargar_productos(cfg) == {"P100": {PF}}
+
+
+def test_excel_del_comprobador_no_sirve_para_aprender():
+    d = tempfile.mkdtemp()
+    f = FacturaT(cdc="1" * 44, numero="001-001-1", items=[it("A1", "ZAPATILLA", 1)])
+    r = tienda.Resultado(factura=f, tienda=PF, motivo="x")
+    p = os.path.join(d, "salida.xlsx")
+    tienda.escribir_salida([r], p, [NY, PF])
+    try:
+        tienda.leer_entrenamiento(p)
+    except ValueError as e:
+        assert "comprobador" in str(e)
+    else:
+        raise AssertionError("debió rechazarse")
+
+
+def test_notas_de_credito_no_se_preguntan_ni_se_aprenden():
+    m = modelo_desbalanceado(100, 20, raros_ny=0)
+    nc = FacturaT(cdc="5" * 44, numero="001-001-5", campos={"Tipo Documento": "Nota de crédito electrónica"},
+                  items=[it("X0", "COSA")])
+    r = tienda.clasificar_con_modelo([nc], ConfigTiendas(tiendas=[NY, PF]), m)[0]
+    assert not r.revisar and r.tienda == tienda.NO_FACTURA, (r.tienda, r.motivo)
+    antes = dict(m.facturas)
+    tienda.aplicar_decisiones([r], {nc.cdc: PF}, m)
+    assert m.facturas == antes and "X0" not in m.por_codigo
+    assert tienda.resumen([r], [NY, PF])[tienda.NO_FACTURA] == 1
 
 
 if __name__ == "__main__":

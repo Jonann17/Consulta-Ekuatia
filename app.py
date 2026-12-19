@@ -750,12 +750,17 @@ class VentanaTiendas(QMainWindow):
                     prueba += f"\n• {t}: muy pocas facturas para probar."
                     continue
                 pct = d["aciertos"] / d["probadas"]
+                perdidas = d["seguras"] - d["aciertos_seguros"]
                 prueba += f"\n• {t}: acerté {d['aciertos']} de {d['probadas']} ({pct:.0%})."
+                if perdidas:
+                    prueba += f" {perdidas} de las suyas las asigné a otra tienda sin preguntarte."
+                    if perdidas / d["probadas"] > 0.05:
+                        flojas.append(t)
                 if d.get("asignadas"):
                     mal = d["asignadas_mal"] / d["asignadas"]
                     prueba += (f" Asigné solo (sin preguntarte) {d['asignadas']} a {t}: "
                                f"{d['asignadas_mal']} eran de otra tienda ({mal:.0%}).")
-                    if mal > 0.1:
+                    if mal > 0.1 and t not in flojas:
                         flojas.append(t)
                 elif pct < 0.8:
                     flojas.append(t)
@@ -822,6 +827,11 @@ class VentanaTiendas(QMainWindow):
         f = QFormLayout()
         self.prod_ruta = QLineEdit()
         f.addRow("Archivo (.xlsx/.csv):", VentanaProceso._con_boton(self.prod_ruta, self._elegir_productos))
+        self.prod_hoja = QComboBox()
+        self.prod_hoja.setToolTip("Hoja del Excel donde está la lista de productos con su tienda.")
+        self.prod_hoja.currentTextChanged.connect(lambda _: self._cargar_columnas_prod(
+            self.prod_codigo.currentText(), self.prod_tienda.currentText(), cambiar_hoja=False))
+        f.addRow("Hoja:", self.prod_hoja)
         self.prod_codigo = QComboBox()
         self.prod_tienda = QComboBox()
         self.prod_tienda.currentTextChanged.connect(lambda _: self._cargar_valores_prod())
@@ -909,6 +919,15 @@ class VentanaTiendas(QMainWindow):
         self.t_reglas.selectRow(n)
 
     def _refrescar_tiendas(self):
+        if getattr(self, "_refrescando", False):
+            return  # la pregunta de abajo saca el foco del campo y lo vuelve a disparar
+        self._refrescando = True
+        try:
+            self._refrescar_tiendas_()
+        finally:
+            self._refrescando = False
+
+    def _refrescar_tiendas_(self):
         antes, ts = self._tiendas_antes, self._lista_tiendas()
         if ts == antes:
             return
@@ -921,6 +940,13 @@ class VentanaTiendas(QMainWindow):
         quitados = [a for a in antes if a not in ts]
         nuevos = [n for n in ts if n not in antes]
         cambios = dict(zip(quitados, nuevos)) if len(quitados) == len(nuevos) else {}
+        if len(cambios) > 1:
+            # varios nombres a la vez: no se puede saber cuál es cuál, se pregunta
+            texto = "\n".join(f"• «{a}» pasa a llamarse «{n}»" for a, n in cambios.items())
+            r = QMessageBox.question(self, NOMBRE, "Cambiaste varios nombres a la vez. ¿Es así?\n\n" + texto +
+                                     "\n\nSi no, elige «No» y en cada fila vas a poder elegir la tienda.")
+            if r != QMessageBox.StandardButton.Yes:
+                cambios = {}
         for tabla, col, extra in ((self.t_entrena, 0, []), (self.t_reglas, 3, []), (self.t_mapa, 1, [tienda.IGNORAR])):
             for r in range(tabla.rowCount()):
                 actual = tabla.cellWidget(r, col).currentText()
@@ -994,9 +1020,26 @@ class VentanaTiendas(QMainWindow):
             self.prod_ruta.setText(r)
             self._cargar_columnas_prod()
 
-    def _cargar_columnas_prod(self, codigo="", col_tienda=""):
+    def _cargar_columnas_prod(self, codigo="", col_tienda="", hoja=None, cambiar_hoja=True):
+        ruta = self.prod_ruta.text()
         try:
-            cols = tienda.columnas_productos(self.prod_ruta.text())
+            if cambiar_hoja:
+                self.prod_hoja.blockSignals(True)
+                self.prod_hoja.clear()
+                nombres = tienda.hojas(ruta)
+                self.prod_hoja.addItems(nombres)
+                self.prod_hoja.setEnabled(len(nombres) > 1)
+                if hoja and hoja in nombres:
+                    self.prod_hoja.setCurrentText(hoja)
+                elif nombres:
+                    # la primera hoja con encabezados reconocibles (la que leería sin elegir)
+                    cols0 = tienda.columnas_productos(ruta)
+                    for h in nombres:
+                        if tienda.columnas_productos(ruta, h) == cols0:
+                            self.prod_hoja.setCurrentText(h)
+                            break
+                self.prod_hoja.blockSignals(False)
+            cols = tienda.columnas_productos(ruta, self.prod_hoja.currentText())
         except Exception as e:  # noqa: BLE001
             QMessageBox.warning(self, NOMBRE, f"No se pudo leer la base de productos:\n{e}")
             return
@@ -1016,7 +1059,8 @@ class VentanaTiendas(QMainWindow):
         if not os.path.isfile(self.prod_ruta.text()) or not self.prod_tienda.currentText():
             return
         try:
-            valores = tienda.valores_columna(self.prod_ruta.text(), self.prod_tienda.currentText())
+            valores = tienda.valores_columna(self.prod_ruta.text(), self.prod_tienda.currentText(),
+                                             hoja=self.prod_hoja.currentText())
         except Exception:  # noqa: BLE001
             return
         previo = self._mapa_de_tabla() or self.cfg.productos_mapa
@@ -1038,7 +1082,8 @@ class VentanaTiendas(QMainWindow):
     def _poner_productos(self):
         self.prod_ruta.setText(self.cfg.productos_ruta)
         if os.path.isfile(self.cfg.productos_ruta):
-            self._cargar_columnas_prod(self.cfg.productos_col_codigo, self.cfg.productos_col_tienda)
+            self._cargar_columnas_prod(self.cfg.productos_col_codigo, self.cfg.productos_col_tienda,
+                                       hoja=self.cfg.productos_hoja)
         self.c_usar_prod.setChecked(self.cfg.usar_productos)
 
     # ------------------------------------------------------------ separar
@@ -1049,6 +1094,7 @@ class VentanaTiendas(QMainWindow):
             usar_productos=self.c_usar_prod.isChecked(),
             productos_ruta=self.prod_ruta.text(),
             productos_col_codigo=self.prod_codigo.currentText(),
+            productos_hoja=self.prod_hoja.currentText(),
             productos_col_tienda=self.prod_tienda.currentText(),
             productos_mapa=self._mapa_de_tabla(),
             entrenamiento=self._archivos_entrenamiento(),
@@ -1108,9 +1154,14 @@ class VentanaTiendas(QMainWindow):
         def tarea():
             try:
                 productos = tienda.cargar_productos(cfg) if cfg.usar_productos else None
-                self.senales.clasificado.emit((n, tienda.clasificar_con_modelo(facturas, cfg, modelo, productos)))
+                datos = (n, tienda.clasificar_con_modelo(facturas, cfg, modelo, productos))
+                senal = self.senales.clasificado
             except Exception as e:  # noqa: BLE001
-                self.senales.error.emit((n, str(e)))
+                datos, senal = (n, str(e)), self.senales.error
+            try:
+                senal.emit(datos)
+            except RuntimeError:
+                pass  # la aplicación ya se cerró
 
         self.hilo = threading.Thread(target=tarea, daemon=True)
         self.hilo.start()
@@ -1129,18 +1180,27 @@ class VentanaTiendas(QMainWindow):
                 self.estado.setText("Cancelado: no se generó el Excel.")
                 return
             decisiones = dlg.decisiones()
-            # se recuerdan por si el Excel no se puede guardar y hay que repetir
-            self.decisiones_previas.update(decisiones)
+            # se recuerdan por si el Excel no se puede guardar y hay que repetir; lo que volviste
+            # a dejar «sin decidir» se olvida
+            for r in dudosas:
+                if r.factura.cdc in decisiones:
+                    self.decisiones_previas[r.factura.cdc] = decisiones[r.factura.cdc]
+                else:
+                    self.decisiones_previas.pop(r.factura.cdc, None)
             manuales = tienda.aplicar_decisiones(resultados, decisiones)
         salida, tiendas = self.salida.text(), self.cfg.tiendas
 
         def tarea():
             try:
                 tienda.escribir_salida(resultados, salida, tiendas)
-                self.senales.listo.emit((n, (tienda.resumen(resultados, tiendas), len(dudosas), manuales,
-                                             resultados, decisiones)))
+                datos = (n, (tienda.resumen(resultados, tiendas), len(dudosas), manuales, resultados, decisiones))
+                senal = self.senales.listo
             except Exception as e:  # noqa: BLE001
-                self.senales.error.emit((n, str(e)))
+                datos, senal = (n, str(e)), self.senales.error
+            try:
+                senal.emit(datos)
+            except RuntimeError:
+                pass  # la aplicación ya se cerró
 
         self.hilo = threading.Thread(target=tarea, daemon=True)
         self.hilo.start()
@@ -1190,6 +1250,8 @@ class VentanaTiendas(QMainWindow):
         return not self.b_comprobar.isEnabled() or bool(self.hilo and self.hilo.is_alive())
 
     def closeEvent(self, ev):
+        if not self.ocupada():
+            self._refrescar_tiendas()  # nombres escritos y todavía sin confirmar
         if self.ocupada():
             if not self.cancelar.is_set():
                 r = QMessageBox.question(self, NOMBRE, "Todavía está separando por tienda. ¿Cerrar igual? "

@@ -32,12 +32,18 @@ La primera vez, Selenium descarga el driver del navegador, así que necesita int
 
 ### Comprobador de tienda (NY Store / New York Performance)
 Separa por tienda las facturas de un período (por ejemplo las recuperadas después del hackeo), aunque todas se hayan emitido desde la misma caja, para hacer la salida de inventario de cada tienda.
-1. **Aprender con este mes:** genera con el proceso automático un Excel con las facturas de este mes de cada tienda. También sirve un reporte de ventas por tienda con la columna de código. Agrégalos a cada tienda y toca *Aprender*. El robot aprende qué productos vende cada tienda y, para productos nuevos, qué tipo de artículo por las palabras de la descripción (por ejemplo «DEPORTIVO» o «RUNNING» en Performance). Además muestra cuánto acierta en una prueba con facturas que no usó para aprender.
+1. **Aprender con este mes:** genera con el proceso automático un Excel con las facturas de este mes de cada tienda. También sirve un reporte de ventas por tienda con la columna de código. Agrégalos a cada tienda y toca *Aprender*. El robot aprende qué productos vende cada tienda y, para productos nuevos, qué tipo de artículo por las palabras de la descripción (por ejemplo «DEPORTIVO» o «RUNNING» en Performance). Además hace una prueba con 1 de cada 5 facturas de cada tienda, que no usa para aprender: dice cuánto acierta en cada tienda y cuántas asignaría solo a la tienda equivocada. Si son muchas, avisa: conviene agregar más facturas o subir la seguridad mínima.
 2. **Separar por tienda:** elige el Excel del período a separar. Cada factura recibe una tienda y un **% de seguridad**.
-3. **Revisión manual:** al final se abre una ventana con las facturas en las que el robot no llegó a la seguridad mínima (80 % por defecto). Ahí eliges la tienda de cada una y, si quieres, el robot aprende también de tus decisiones.
+3. **Revisión manual:** al final se abre una ventana con las facturas dudosas. Ahí eliges la tienda de cada una y, si quieres, el robot aprende también de tus decisiones (cuando el Excel quedó guardado, y cada factura una sola vez). El robot pregunta cuando:
+   - no llega a la seguridad mínima (80 % por defecto);
+   - ningún producto de la factura es típico de la tienda que elegiría (por ejemplo, solo productos que venden las dos);
+   - los productos apuntan a una tienda pero la otra vende mucho más;
+   - la factura tiene productos nunca vistos y lo conocido no alcanza por sí solo.
 4. **Resultado:** un Excel con las hojas *Resumen*, *Salida NY Store* y *Salida New York Performance* (cantidad por producto, para el RPA de salida de inventario), *Facturas* (tienda, seguridad y motivo de cada una), *Detalle* y *Revisar a mano*.
 
-Las notas de crédito y otros documentos que no son facturas no se cuentan como salida. Como opciones, hay **reglas** («campo + condición → tienda», que mandan sobre lo aprendido) y una **base de productos** con una columna de tienda.
+Las notas de crédito y otros documentos que no son facturas no se cuentan como salida ni se preguntan.
+
+**Límite a tener en cuenta:** si las dos tiendas venden muchos de los mismos productos, una factura con solo esos productos no se puede distinguir. El robot la pregunta. Igual, si una tienda vende mucho más que la otra, algunas facturas de la tienda chica pueden quedar en la grande. La prueba de *Aprender* muestra cuántas. Como opciones, hay **reglas** («campo + condición → tienda», que mandan sobre lo aprendido) y una **base de productos** con una columna de tienda.
 El aprendizaje y la configuración se guardan en `%APPDATA%\ConsultaEkuatia`.
 
 ### En las dos ventanas de consulta
