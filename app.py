@@ -98,7 +98,7 @@ class VentanaProceso(QMainWindow):
         super().__init__()
         self.principal = principal
         self.setWindowTitle(f"{self.titulo} — {NOMBRE}")
-        self.resize(820, 680)
+        self.resize(820, 740)
         self.cancelar = threading.Event()
         self.hilo: QThread | None = None
         self.trabajador: Trabajador | None = None
@@ -318,8 +318,19 @@ class VentanaAutomatica(VentanaProceso):
         self.panel_sifen = QWidget()
         f = QFormLayout(self.panel_sifen)
         f.setContentsMargins(22, 0, 0, 0)
-        f.addRow("Certificado (.p12/.pfx):", self._con_boton(self.cert, self._elegir_cert))
-        f.addRow("Contraseña:", self.clave)
+        f.addRow("Certificado:", self._con_boton(self.cert, self._elegir_cert))
+        fila_clave = QWidget()
+        hc = QHBoxLayout(fila_clave)
+        hc.setContentsMargins(0, 0, 0, 0)
+        b_probar = QPushButton("Probar certificado")
+        b_probar.clicked.connect(self._probar_cert)
+        hc.addWidget(self.clave, 1)
+        hc.addWidget(b_probar)
+        f.addRow("Contraseña:", fila_clave)
+        self.info_cert = QLabel("Acepta .p12, .pfx, .crt o .pem (con su clave privada).")
+        self.info_cert.setObjectName("subtitulo")
+        self.info_cert.setWordWrap(True)
+        f.addRow("", self.info_cert)
         f.addRow("Ambiente:", self.ambiente)
 
         self.panel_carpeta = QWidget()
@@ -341,9 +352,30 @@ class VentanaAutomatica(VentanaProceso):
         self.panel_carpeta.setEnabled(not sifen)
 
     def _elegir_cert(self):
-        r, _ = QFileDialog.getOpenFileName(self, "Certificado digital", "", "Certificado (*.p12 *.pfx);;Todos (*.*)")
+        r, _ = QFileDialog.getOpenFileName(self, "Certificado digital", "",
+                                           "Certificado (*.p12 *.pfx *.crt *.cer *.pem *.key);;Todos (*.*)")
         if r:
             self.cert.setText(r)
+            self.info_cert.setText("Escribe la contraseña y toca «Probar certificado».")
+
+    def _probar_cert(self):
+        """Valida archivo + contraseña en la PC (no se conecta a SIFEN)."""
+        if not os.path.isfile(self.cert.text()):
+            QMessageBox.warning(self, NOMBRE, "Primero elige el archivo del certificado.")
+            return
+        try:
+            _, cert, _ = core.cargar_credenciales(self.cert.text(), self.clave.text())
+            d = core.describir_certificado(cert)
+        except Exception as e:  # noqa: BLE001
+            self.info_cert.setText("✗ " + str(e))
+            self.info_cert.setStyleSheet("color: #b42318")
+            QMessageBox.warning(self, NOMBRE, str(e))
+            return
+        estado = "VENCIDO" if d["vencido"] else "vigente"
+        texto = (f"✓ Titular: {d['titular']}" + (f" ({d['serie_titular']})" if d["serie_titular"] else "")
+                 + f" · Emisor: {d['emisor']} · Vence: {d['vence']} ({estado})")
+        self.info_cert.setText(texto)
+        self.info_cert.setStyleSheet("color: #b42318" if d["vencido"] else "color: #1a7f37")
 
     def _elegir_carpeta(self):
         r = QFileDialog.getExistingDirectory(self, "Carpeta con los XML")
@@ -353,7 +385,7 @@ class VentanaAutomatica(VentanaProceso):
     def validar_opciones(self):
         if self.r_sifen.isChecked():
             if not os.path.isfile(self.cert.text()):
-                raise ValueError("Elige el certificado .p12 / .pfx de la empresa.")
+                raise ValueError("Elige el certificado de la empresa (.p12, .pfx, .crt o .pem).")
         elif not os.path.isdir(self.carpeta.text()):
             raise ValueError("Elige la carpeta con los XML.")
 

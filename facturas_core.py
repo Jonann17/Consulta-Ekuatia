@@ -156,19 +156,124 @@ def extraer_de_de_respuesta(xml_resp: str) -> tuple[ET.Element | None, str]:
 
 
 # ------------------------------------------------------------------- SIFEN
+class ErrorCertificado(ValueError):
+    pass
+
+
+def _claves_de_pem(datos: bytes, clave: bytes | None):
+    """Devuelve (claves_privadas, certificados) de un archivo PEM."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+    claves, certs = [], []
+    for m in re.finditer(rb"-----BEGIN ([A-Z0-9 ]+)-----.+?-----END \1-----", datos, re.S):
+        tipo, texto = m.group(1), m.group(0)
+        if b"PRIVATE KEY" in tipo:
+            try:
+                claves.append(load_pem_private_key(texto, password=clave or None))
+            except TypeError as e:  # cifrada sin contraseña, o sin cifrar con contraseña
+                if clave and "not encrypted" in str(e).lower():
+                    claves.append(load_pem_private_key(texto, password=None))
+                else:
+                    raise ErrorCertificado("La clave privada está protegida: escribe la contraseña.") from e
+            except ValueError as e:
+                raise ErrorCertificado("Contraseña incorrecta para la clave privada.") from e
+        elif tipo == b"CERTIFICATE":
+            certs.append(x509.load_pem_x509_certificate(texto))
+    return claves, certs
+
+
+def cargar_credenciales(ruta_cert: str, clave: str = ""):
+    """Lee el certificado y su clave privada en cualquier formato habitual.
+
+    Acepta .p12/.pfx (aunque tenga otra extensión, p. ej. .crt), PEM con
+    la clave dentro (cifrada o no) o PEM + un .key con el mismo nombre en
+    la misma carpeta. Devuelve (clave_privada, certificado, intermedios).
+    """
+    from cryptography import x509
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, pkcs12
+
+    ruta = Path(ruta_cert)
+    datos = ruta.read_bytes()
+    pw = clave.encode() if clave else None
+    claves, certs = [], []
+
+    if b"-----BEGIN" in datos:
+        claves, certs = _claves_de_pem(datos, pw)
+        if not claves:
+            for ext in (".key", ".pem"):
+                extra = ruta.with_suffix(ext)
+                if extra != ruta and extra.is_file():
+                    k, c = _claves_de_pem(extra.read_bytes(), pw)
+                    claves += k
+                    certs += c
+    else:
+        p12_error = None
+        for intento in ([pw] if pw else []) + [None]:
+            try:
+                k, c, extras = pkcs12.load_key_and_certificates(datos, intento)
+                claves = [k] if k else []
+                certs = ([c] if c else []) + list(extras or [])
+                p12_error = None
+                break
+            except ValueError as e:
+                p12_error = e
+        if p12_error is not None:
+            try:
+                certs = [x509.load_der_x509_certificate(datos)]
+            except ValueError:
+                raise ErrorCertificado(
+                    "No se pudo abrir el certificado: la contraseña es incorrecta o el archivo no es un "
+                    "certificado válido (.p12/.pfx/.crt/.pem).") from p12_error
+
+    if not certs:
+        raise ErrorCertificado("El archivo no contiene ningún certificado.")
+    if not claves:
+        raise ErrorCertificado(
+            "El archivo solo tiene la parte pública del certificado, sin la clave privada. "
+            "Pide el certificado en formato .p12/.pfx con contraseña, o el .crt junto con su archivo .key "
+            "(con el mismo nombre y en la misma carpeta).")
+
+    clave_priv = claves[0]
+    pub = clave_priv.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    propio = next((c for c in certs
+                   if c.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo) == pub), None)
+    if propio is None:
+        raise ErrorCertificado("La clave privada no corresponde a ningún certificado del archivo.")
+    return clave_priv, propio, [c for c in certs if c is not propio]
+
+
+def describir_certificado(cert) -> dict:
+    """Datos legibles del certificado para mostrarlos a la persona."""
+    from datetime import datetime, timezone
+
+    from cryptography.x509.oid import NameOID
+
+    def campo(nombre, oid):
+        v = nombre.get_attributes_for_oid(oid)
+        return v[0].value if v else ""
+
+    suj = cert.subject
+    hasta = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after.replace(tzinfo=timezone.utc)
+    return {
+        "titular": campo(suj, NameOID.COMMON_NAME) or campo(suj, NameOID.ORGANIZATION_NAME),
+        "serie_titular": campo(suj, NameOID.SERIAL_NUMBER),
+        "emisor": campo(cert.issuer, NameOID.COMMON_NAME) or campo(cert.issuer, NameOID.ORGANIZATION_NAME),
+        "vence": hasta.strftime("%d/%m/%Y"),
+        "vencido": hasta < datetime.now(timezone.utc),
+    }
+
+
 class ClienteSifen:
-    """Consulta DE por CDC (siConsDE) con el certificado .p12/.pfx."""
+    """Consulta DE por CDC (siConsDE) con el certificado de la empresa."""
 
     def __init__(self, ruta_cert: str, clave: str, url: str, timeout: int = 60):
         import requests
-        from cryptography.hazmat.primitives.serialization import (
-            Encoding, NoEncryption, PrivateFormat, pkcs12,
-        )
+        from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 
-        datos = Path(ruta_cert).read_bytes()
-        key, cert, extras = pkcs12.load_key_and_certificates(datos, clave.encode() if clave else None)
-        if key is None or cert is None:
-            raise ValueError("El certificado no tiene clave privada o certificado.")
+        key, cert, extras = cargar_credenciales(ruta_cert, clave)
+        if describir_certificado(cert)["vencido"]:
+            raise ErrorCertificado("El certificado está vencido.")
         self._dir = tempfile.TemporaryDirectory(prefix="sifen_")
         cert_pem = os.path.join(self._dir.name, "c.pem")
         key_pem = os.path.join(self._dir.name, "k.pem")
