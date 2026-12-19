@@ -1,3 +1,5 @@
+PyQt6>=6.6
 openpyxl>=3.1
 requests>=2.31
 cryptography>=42
+selenium>=4.20

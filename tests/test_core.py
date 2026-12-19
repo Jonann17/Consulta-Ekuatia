@@ -8,6 +8,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import facturas_core as core  # noqa: E402
 import updater  # noqa: E402
+import ekuatia_web  # noqa: E402
+import json  # noqa: E402
 
 CDC = "01800000000001001000000122026111512345678901"
 CDC2 = "01800000000001001000000132026111512345678902"
@@ -55,6 +57,20 @@ def test_todo():
     from openpyxl import load_workbook
     filas = list(load_workbook(salida).active.values)
     assert len(filas) == 4 and filas[1][5] == "P-001" and filas[3][12].startswith("Error")
+
+    # respuesta JSON de la consulta pública de e-Kuatia (proceso semiautomático)
+    de_json = {"@Id": CDC, "gTimb": {"dEst": "001", "dPunExp": "002", "dNumDoc": "0000099"},
+               "gDatGralOpe": {"dFeEmiDE": "2026-11-20", "gDatRec": {"dRucRec": "80012345", "dDVRec": 6, "dNomRec": "X"}},
+               "gDtipDE": {"gCamItem": {"dCodInt": "A1", "dDesProSer": "Uno", "dCantProSer": 3,
+                                        "gValorItem": {"dPUniProSer": 1000, "gValorRestaItem": {"dTotOpeItem": 3000}}}},
+               "gTotSub": {"dTotGralOpe": 3000}}
+    f2 = ekuatia_web.parsear_respuesta(200, json.dumps({"DE": de_json}), CDC)
+    assert f2.numero == "001-002-0000099" and f2.items[0]["codigo"] == "A1" and f2.items[0]["total_item"] == 3000
+    try:
+        ekuatia_web.parsear_respuesta(404, '{"mensaje": "CDC no encontrado"}', CDC)
+        raise AssertionError("debió fallar")
+    except RuntimeError as e:
+        assert "no encontrado" in str(e)
 
     assert updater.es_mas_nueva("v1.0.10", "1.0.9") and not updater.es_mas_nueva("v1.0.0", "1.0.0")
 

@@ -14,12 +14,26 @@ Al abrirse, la app revisa si hay una Release más nueva. Si la hay, muestra las 
 
 ## Uso
 
-1. **CSV con CDC.** Si no lo eliges, *Iniciar* te lo pide. La app busca cualquier número de 44 dígitos, así que funciona con el CSV de Marangatu tal cual.
-2. **Origen de los XML:**
-   - **Web service SIFEN** (`siConsDE`): necesita el certificado digital de la empresa (`.p12`/`.pfx`) y su contraseña. La contraseña solo se usa en memoria. Los archivos temporales con la clave se borran al terminar.
-   - **Carpeta con XML ya descargados**, por ejemplo exportados del sistema de facturación. Se buscan también en subcarpetas.
-3. **Rango opcional** para probar con pocas facturas, por ejemplo de la fila 1 a la 3.
-4. **Iniciar.** Una factura con error no detiene el proceso: queda marcada en la columna *Estado*. El Excel se guarda cada 50 facturas para no perder avance.
+La ventana principal tiene dos botones. Cada uno abre su propia ventana:
+
+### Proceso automático (SIFEN)
+No necesita intervención. Consulta cada CDC en el web service de SIFEN (`siConsDE`).
+- Necesita el **certificado digital de la empresa** (`.p12`/`.pfx`) y su contraseña. La contraseña solo se usa en memoria y los archivos temporales con la clave se borran al terminar.
+- También puede leer una **carpeta con XML ya descargados**, por ejemplo exportados del sistema de facturación.
+
+### Proceso semiautomático (RPA en e-Kuatia + CAPTCHA)
+No necesita certificado. Con **Selenium** maneja el **Edge o Chrome** instalado en la PC:
+1. Abre la consulta pública de e-Kuatia y escribe el CDC.
+2. **Tú resuelves el CAPTCHA** ("No soy un robot").
+3. La app envía la consulta, lee los ítems de la respuesta de la página y pasa a la siguiente factura.
+
+Si el CAPTCHA no se resuelve en el tiempo configurado (por defecto 180 s), esa factura queda con error y sigue con la próxima. Si cierras el navegador, el proceso se detiene y guarda lo hecho.
+La primera vez, Selenium descarga el driver del navegador, así que necesita internet.
+
+### En las dos ventanas
+- **CSV con CDC.** Si no lo eliges, *Iniciar* te lo pide. Busca cualquier número de 44 dígitos, así que funciona con el CSV de Marangatu tal cual.
+- **Rango opcional** para probar con pocas, por ejemplo de la fila 1 a la 3.
+- Un error en una factura no detiene el proceso: queda marcado en la columna *Estado*. El Excel se guarda cada 50 facturas.
 
 ### Columnas del Excel
 CDC · Nro. Factura · Fecha · RUC Cliente · Cliente · Código Producto · Descripción · Cantidad · Unidad · Precio Unitario · Total Ítem · Total Factura · Estado
@@ -36,7 +50,7 @@ Cada pull request también compila el .exe y lo deja en *Actions → Artifacts* 
 
 ```bat
 pip install -r requirements.txt
-python app.py            :: ejecutar desde el código
+python app.py            :: ejecutar desde el código (interfaz PyQt6)
 python tests\test_core.py
 build_windows.bat        :: generar dist\ConsultaEkuatia.exe localmente
 ```

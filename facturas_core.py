@@ -273,6 +273,10 @@ def fila_error(cdc: str, estado: str) -> list:
 
 
 # ---------------------------------------------------------------- proceso
+class DetenerProceso(Exception):
+    """Detiene todo el lote (p. ej. se cerró el navegador); se guarda lo hecho."""
+
+
 def procesar(
     cdcs: list[str],
     obtener: Callable[[str], Factura],
@@ -297,6 +301,9 @@ def procesar(
             clave = "ok" if fac.items else "sin_items"
             res[clave] += 1
             progreso(i, total, f"{cdc}: {len(fac.items)} ítem(s)")
+        except (DetenerProceso, InterruptedError) as e:
+            progreso(i - 1, total, f"Detenido: {e}")
+            break
         except Exception as e:  # noqa: BLE001 - se reporta en el Excel
             msg = f"Error: {e}"[:250]
             filas.append(fila_error(cdc, msg))

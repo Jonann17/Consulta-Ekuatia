@@ -46,7 +46,7 @@ jobs:
         run: python tests/test_core.py
 
       - name: Compilar .exe
-        run: python -m PyInstaller --noconfirm --onefile --windowed --name ConsultaEkuatia app.py
+        run: python -m PyInstaller --noconfirm --onefile --windowed --name ConsultaEkuatia --collect-all selenium app.py
 
       - uses: actions/upload-artifact@v4
         with:
