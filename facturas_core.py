@@ -94,6 +94,48 @@ class Factura:
     cliente: str = ""
     total: object = None
     items: list[dict] = field(default_factory=list)
+    campos: dict[str, str] = field(default_factory=dict)  # todos los datos de cabecera del DE
+
+
+# Grupos que no son datos de cabecera (ítems, firma, datos del KuDE).
+_EXCLUIR_CAMPOS = {"gCamItem", "Signature", "gCamFuFD"}
+
+TIPOS_DE = {
+    "1": "Factura electrónica", "4": "Autofactura electrónica", "5": "Nota de crédito electrónica",
+    "6": "Nota de débito electrónica", "7": "Nota de remisión electrónica",
+}
+
+
+def aplanar_campos(de) -> dict[str, str]:
+    """Todos los valores de cabecera del DE como {nombre: valor}.
+
+    El nombre es la etiqueta SIFEN (p. ej. dInfoEmi, dDenSuc, dDirEmi). Si la
+    misma etiqueta aparece bajo grupos distintos se antepone el grupo
+    (gEmis.cPaisEmi); si se repite en el mismo grupo los valores se unen con " | ".
+    """
+    por_ruta: dict[tuple, list[str]] = {}
+
+    def recorrer(nodo, ruta):
+        hijos = list(nodo)
+        if not hijos:
+            texto = (nodo.text or "").strip()
+            if texto:
+                por_ruta.setdefault(ruta, []).append(texto)
+            return
+        for h in hijos:
+            nombre = _local(h.tag)
+            if nombre not in _EXCLUIR_CAMPOS:
+                recorrer(h, ruta + (nombre,))
+
+    recorrer(de, ())
+    etiquetas: dict[str, set] = {}
+    for ruta in por_ruta:
+        etiquetas.setdefault(ruta[-1], set()).add(ruta[:-1])
+    campos = {}
+    for ruta, valores in por_ruta.items():
+        nombre = ruta[-1] if len(etiquetas[ruta[-1]]) == 1 else ".".join(ruta[-2:])
+        campos[nombre] = " | ".join(dict.fromkeys(valores))[:2000]
+    return campos
 
 
 def parsear_de(xml_de: str | ET.Element, cdc: str = "") -> Factura:
@@ -115,7 +157,14 @@ def parsear_de(xml_de: str | ET.Element, cdc: str = "") -> Factura:
         ruc_cliente=f"{ruc}-{dv}" if ruc and dv else (ruc or _texto(rec, "dNumIDRec")),
         cliente=_texto(rec, "dNomRec"),
         total=_num(_texto(de, "gTotSub", "dTotGralOpe")),
+        campos=aplanar_campos(de),
     )
+    fac.campos.setdefault("Id", cdc)
+    if "iTiDE" not in fac.campos and len(cdc) == 44:
+        fac.campos["iTiDE"] = str(int(cdc[:2]))
+    m = re.search(r"[T ](\d{2}:\d{2})", fac.fecha)
+    if m:
+        fac.campos["Hora"] = m.group(1)
     for item in (e for e in de.iter() if _local(e.tag) == "gCamItem"):
         valor = _buscar(item, "gValorItem")
         total_item = _texto(valor, "gValorRestaItem", "dTotOpeItem") or _texto(valor, "dTotBruOpeItem")
@@ -355,10 +404,33 @@ COLUMNAS = [
     ("Cliente", 32), ("Código Producto", 18), ("Descripción", 40),
     ("Cantidad", 11), ("Unidad", 10), ("Precio Unitario", 16),
     ("Total Ítem", 16), ("Total Factura", 16), ("Estado", 30),
+    ("Establecimiento", 15), ("Punto Exp.", 11), ("Tipo Documento", 28), ("Hora", 8),
 ]
 
+# Orden preferido de la hoja "Campos" (lo más útil para saber la tienda primero).
+CAMPOS_PRIMERO = ["dEst", "dPunExp", "dNumDoc", "Hora", "iTiDE", "dDesTiDE", "dDenSuc", "dDirEmi", "dNumCas",
+                  "dNomFanEmi", "dInfoEmi", "dInfoFisc", "dOrdVta", "dOrdCompra", "dAsiento"]
 
-def escribir_excel(filas: Iterable[list], ruta: str):
+
+def tipo_documento(cdc: str = "", campos: dict | None = None) -> str:
+    campos = campos or {}
+    if campos.get("dDesTiDE"):
+        return campos["dDesTiDE"]
+    cod = campos.get("iTiDE") or (str(int(cdc[:2])) if len(cdc) == 44 and cdc[:2].isdigit() else "")
+    return TIPOS_DE.get(cod, f"Tipo {cod}" if cod else "")
+
+
+def _extras(fac: "Factura") -> list:
+    """Establecimiento, punto de expedición, tipo de documento y hora."""
+    partes = fac.numero.split("-") if fac.numero else []
+    est = fac.campos.get("dEst") or (partes[0] if len(partes) == 3 else "")
+    pun = fac.campos.get("dPunExp") or (partes[1] if len(partes) == 3 else "")
+    if not est and len(fac.cdc) == 44:
+        est, pun = fac.cdc[11:14], fac.cdc[14:17]
+    return [est, pun, tipo_documento(fac.cdc, fac.campos), fac.campos.get("Hora", "")]
+
+
+def escribir_excel(filas: Iterable[list], ruta: str, campos: dict[str, dict] | None = None):
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -379,23 +451,41 @@ def escribir_excel(filas: Iterable[list], ruta: str):
             c.number_format = "#,##0.####"
     ws.freeze_panes = "A2"
     ws.auto_filter.ref = ws.dimensions
+
+    # Hoja "Campos": todos los datos de cabecera de cada factura, para el
+    # comprobador de tienda (dInfoEmi, dDenSuc, dirección, caja, hora, ...).
+    if campos:
+        todas = {k for c in campos.values() for k in c}
+        orden = [k for k in CAMPOS_PRIMERO if k in todas] + sorted(todas - set(CAMPOS_PRIMERO))
+        wc = wb.create_sheet("Campos")
+        wc.append(["CDC"] + orden)
+        for i in range(1, len(orden) + 2):
+            celda = wc.cell(row=1, column=i)
+            celda.font = Font(bold=True, color="FFFFFF")
+            celda.fill = PatternFill("solid", fgColor="1F4E78")
+            wc.column_dimensions[get_column_letter(i)].width = 48 if i == 1 else 18
+        for cdc, c in campos.items():
+            wc.append([cdc] + [c.get(k, "") for k in orden])
+        wc.freeze_panes = "B2"
+        wc.auto_filter.ref = wc.dimensions
     os.makedirs(os.path.dirname(os.path.abspath(ruta)), exist_ok=True)
     wb.save(ruta)
 
 
 def filas_de_factura(fac: Factura, estado: str = "OK") -> list[list]:
     base = [fac.cdc, fac.numero, fac.fecha, fac.ruc_cliente, fac.cliente]
+    extras = _extras(fac)
     if not fac.items:
-        return [base + ["", "", None, "", None, None, fac.total, "Sin ítems"]]
+        return [base + ["", "", None, "", None, None, fac.total, "Sin ítems"] + extras]
     return [
         base + [it["codigo"], it["descripcion"], it["cantidad"], it["unidad"],
-                it["precio_unitario"], it["total_item"], fac.total, estado]
+                it["precio_unitario"], it["total_item"], fac.total, estado] + extras
         for it in fac.items
     ]
 
 
 def fila_error(cdc: str, estado: str) -> list:
-    return [cdc, "", "", "", "", "", "", None, "", None, None, None, estado]
+    return [cdc, "", "", "", "", "", "", None, "", None, None, None, estado] + _extras(Factura(cdc=cdc))
 
 
 # ---------------------------------------------------------------- proceso
@@ -415,6 +505,7 @@ def procesar(
     """Recorre los CDC, nunca se detiene por un error individual y guarda
     el Excel periódicamente para no perder avance."""
     filas: list[list] = []
+    campos: dict[str, dict] = {}
     res = {"ok": 0, "sin_items": 0, "error": 0}
     total = len(cdcs)
     for i, cdc in enumerate(cdcs, 1):
@@ -424,6 +515,7 @@ def procesar(
         try:
             fac = obtener(cdc)
             filas.extend(filas_de_factura(fac))
+            campos[fac.cdc or cdc] = fac.campos
             clave = "ok" if fac.items else "sin_items"
             res[clave] += 1
             progreso(i, total, f"{cdc}: {len(fac.items)} ítem(s)")
@@ -436,10 +528,10 @@ def procesar(
             res["error"] += 1
             progreso(i, total, f"{cdc}: {msg}")
         if guardar_cada and i % guardar_cada == 0:
-            escribir_excel(filas, ruta_excel)
+            escribir_excel(filas, ruta_excel, campos)
         if pausa:
             time.sleep(pausa)
-    escribir_excel(filas, ruta_excel)
+    escribir_excel(filas, ruta_excel, campos)
     return res
 
 

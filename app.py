@@ -17,13 +17,14 @@ import threading
 from PyQt6.QtCore import QObject, Qt, QThread, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QFont
 from PyQt6.QtWidgets import (
-    QApplication, QButtonGroup, QComboBox, QFileDialog, QFormLayout, QFrame,
-    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
-    QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QSpinBox,
-    QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
+    QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QSpinBox, QTableWidget,
+    QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
 import facturas_core as core
+import tienda
 import updater
 from version import __version__
 
@@ -449,6 +450,647 @@ class VentanaSemiautomatica(VentanaProceso):
 
 
 # =====================================================================
+#  Comprobador de tienda
+# =====================================================================
+class _Senales(QObject):
+    clasificado = pyqtSignal(object)
+    listo = pyqtSignal(object)
+    error = pyqtSignal(str)
+
+
+class DialogoRevision(QDialog):
+    """Facturas en las que el robot no estaba seguro: la persona elige la tienda."""
+
+    SIN_DECIDIR = "(sin decidir)"
+
+    def __init__(self, padre, resultados, tiendas):
+        super().__init__(padre)
+        self.setWindowTitle(f"Revisar facturas dudosas — {NOMBRE}")
+        self.resize(1100, 620)
+        self.resultados = resultados
+        v = QVBoxLayout(self)
+        t = QLabel(f"El robot no estaba seguro de {len(resultados)} factura(s). Elige la tienda de cada una "
+                   "(pasa el mouse sobre «Productos» para ver todos). Las que dejes «sin decidir» quedan en la hoja "
+                   "«Revisar a mano» del Excel.")
+        t.setWordWrap(True)
+        v.addWidget(t)
+        self.tabla = QTableWidget(len(resultados), 7)
+        self.tabla.setHorizontalHeaderLabels(["Nro. Factura", "Fecha", "Total", "Productos", "Sugerencia del robot",
+                                              "Seguridad", "Tienda"])
+        hh = self.tabla.horizontalHeader()
+        for i in range(7):
+            hh.setSectionResizeMode(i, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        opciones = [self.SIN_DECIDIR] + list(tiendas)
+        for fila, r in enumerate(resultados):
+            f = r.factura
+            prods = [f"{it.get('cantidad')} × {it.get('descripcion') or it.get('codigo')}" for it in f.items]
+            celdas = [f.numero, str(f.fecha)[:16].replace("T", " "),
+                      f"{f.total:,.0f}".replace(",", ".") if isinstance(f.total, (int, float)) else str(f.total or ""),
+                      "; ".join(prods), r.sugerida or "—",
+                      f"{r.seguridad:.0%}" if r.seguridad is not None else "—"]
+            for col, texto in enumerate(celdas):
+                item = QTableWidgetItem(texto)
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                if col == 3:
+                    item.setToolTip("\n".join(prods) + f"\n\n{r.motivo}")
+                self.tabla.setItem(fila, col, item)
+            combo = QComboBox()
+            combo.addItems(opciones)
+            self.tabla.setCellWidget(fila, 6, combo)
+        v.addWidget(self.tabla, 1)
+        h = QHBoxLayout()
+        b = QPushButton("Usar la sugerencia del robot en todas")
+        b.clicked.connect(self._usar_sugerencias)
+        h.addWidget(b)
+        b = QPushButton("Dejar todas sin decidir")
+        b.clicked.connect(lambda: [self.tabla.cellWidget(i, 6).setCurrentIndex(0) for i in range(self.tabla.rowCount())])
+        h.addWidget(b)
+        h.addStretch()
+        b = QPushButton("Cancelar")
+        b.clicked.connect(self.reject)
+        h.addWidget(b)
+        b = QPushButton("Guardar decisiones y generar Excel")
+        b.setObjectName("primario")
+        b.clicked.connect(self.accept)
+        h.addWidget(b)
+        v.addLayout(h)
+
+    def _usar_sugerencias(self):
+        for i, r in enumerate(self.resultados):
+            if r.sugerida:
+                self.tabla.cellWidget(i, 6).setCurrentText(r.sugerida)
+
+    def decisiones(self) -> dict[str, str]:
+        out = {}
+        for i, r in enumerate(self.resultados):
+            t = self.tabla.cellWidget(i, 6).currentText()
+            if t != self.SIN_DECIDIR:
+                out[r.factura.cdc] = t
+        return out
+
+
+class VentanaTiendas(QMainWindow):
+    titulo = "Comprobador de tienda"
+    descripcion = ("Aprende qué se vende en cada tienda con las facturas de este mes y separa por tienda las "
+                   "facturas de otro período (p. ej. las recuperadas con el proceso automático). Las facturas de las "
+                   "que no está seguro te las muestra al final para que decidas tú.")
+
+    def __init__(self, principal):
+        super().__init__()
+        self.principal = principal
+        self.setWindowTitle(f"{self.titulo} — {NOMBRE}")
+        self.resize(940, 860)
+        self.cancelar = threading.Event()
+        self.hilo: threading.Thread | None = None
+        self.facturas: list = []
+        self.campos: list[str] = list(tienda.CAMPOS_BASE)
+        self.cfg = tienda.cargar_config()
+        self.modelo = tienda.Modelo.cargar()
+        self.senales = _Senales()
+        self.senales.clasificado.connect(self._revisar)
+        self.senales.listo.connect(self._listo)
+        self.senales.error.connect(self._error)
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        lay = QVBoxLayout(central)
+        lay.setContentsMargins(16, 14, 16, 14)
+        t = QLabel(self.titulo)
+        t.setObjectName("titulo")
+        d = QLabel(self.descripcion)
+        d.setObjectName("subtitulo")
+        d.setWordWrap(True)
+        lay.addWidget(t)
+        lay.addWidget(d)
+
+        g = QGroupBox("Tiendas")
+        f = QFormLayout(g)
+        self.tiendas = QLineEdit(", ".join(self.cfg.tiendas))
+        self.tiendas.setToolTip("Nombres de las tiendas separados por coma. La primera es la Tienda 1.")
+        self.tiendas.editingFinished.connect(self._refrescar_tiendas)
+        f.addRow("Tienda 1, Tienda 2:", self.tiendas)
+        lay.addWidget(g)
+
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._tab_entrenar(), "1. Aprender con este mes")
+        self.tabs.addTab(self._tab_reglas(), "Reglas (opcional)")
+        self.tabs.addTab(self._tab_productos(), "Base de productos (opcional)")
+        lay.addWidget(self.tabs, 1)
+
+        g = QGroupBox("2. Separar por tienda")
+        f = QFormLayout(g)
+        self.entrada = QLineEdit()
+        self.entrada.setPlaceholderText("Excel del proceso automático del período a separar (p. ej. lo recuperado)")
+        self.entrada.editingFinished.connect(self._cargar_reporte)
+        f.addRow("Excel a separar:", VentanaProceso._con_boton(self.entrada, self._elegir_entrada))
+        self.salida = QLineEdit(os.path.join(os.path.expanduser("~"), "Documents", "salida_por_tienda.xlsx"))
+        f.addRow("Guardar resultado en:", VentanaProceso._con_boton(self.salida, self._elegir_salida))
+        fila = QWidget()
+        hf = QHBoxLayout(fila)
+        hf.setContentsMargins(0, 0, 0, 0)
+        self.umbral = QSpinBox()
+        self.umbral.setRange(50, 100)
+        self.umbral.setSuffix(" %")
+        self.umbral.setValue(self.cfg.umbral)
+        hf.addWidget(self.umbral)
+        hf.addWidget(QLabel("(si el robot está menos seguro que esto, te pregunta a ti)"))
+        hf.addStretch()
+        f.addRow("Seguridad mínima:", fila)
+        self.c_aprender = QCheckBox("Aprender también de mis decisiones manuales")
+        self.c_aprender.setChecked(self.cfg.aprender_decisiones)
+        f.addRow("", self.c_aprender)
+        self.info = QLabel("")
+        self.info.setObjectName("subtitulo")
+        self.info.setWordWrap(True)
+        f.addRow("", self.info)
+        lay.addWidget(g)
+
+        h = QHBoxLayout()
+        self.b_comprobar = QPushButton("▶  Separar por tienda")
+        self.b_comprobar.setObjectName("primario")
+        self.b_comprobar.clicked.connect(self._comprobar)
+        self.b_abrir = QPushButton("Abrir Excel")
+        self.b_abrir.setEnabled(False)
+        self.b_abrir.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self.salida.text())))
+        h.addWidget(self.b_comprobar)
+        h.addStretch()
+        h.addWidget(self.b_abrir)
+        lay.addLayout(h)
+        self.estado = QLabel("Listo.")
+        self.estado.setObjectName("estado")
+        self.estado.setWordWrap(True)
+        lay.addWidget(self.estado)
+
+        for t_, rutas in self.cfg.entrenamiento.items():
+            for ruta in rutas:
+                self._fila_entrenamiento(t_, ruta)
+        self._poner_reglas(self.cfg.reglas)
+        self._poner_productos()
+        self._mostrar_modelo()
+
+    # ------------------------------------------------------------ pestaña: aprender
+    def _tab_entrenar(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        ayuda = QLabel("Agrega los Excel de ESTE MES de cada tienda (generados con el proceso automático a partir del "
+                       "CSV de cada tienda) o un reporte de ventas por tienda con la columna de código de producto. "
+                       "El robot aprende qué productos y qué tipo de artículos vende cada tienda.")
+        ayuda.setWordWrap(True)
+        ayuda.setObjectName("subtitulo")
+        v.addWidget(ayuda)
+        self.t_entrena = QTableWidget(0, 2)
+        self.t_entrena.setHorizontalHeaderLabels(["Tienda", "Archivo de este mes"])
+        self.t_entrena.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.t_entrena.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        v.addWidget(self.t_entrena, 1)
+        h = QHBoxLayout()
+        b = QPushButton("Agregar archivo…")
+        b.clicked.connect(self._agregar_entrenamiento)
+        h.addWidget(b)
+        b = QPushButton("Quitar")
+        b.clicked.connect(lambda: self._quitar_fila(self.t_entrena))
+        h.addWidget(b)
+        h.addStretch()
+        b = QPushButton("Aprender")
+        b.setObjectName("primario")
+        b.clicked.connect(self._entrenar)
+        h.addWidget(b)
+        v.addLayout(h)
+        self.l_modelo = QLabel("")
+        self.l_modelo.setWordWrap(True)
+        self.l_modelo.setMinimumHeight(44)
+        self.l_modelo.setAlignment(Qt.AlignmentFlag.AlignTop)
+        v.addWidget(self.l_modelo)
+        return w
+
+    def _fila_entrenamiento(self, t="", ruta=""):
+        r = self.t_entrena.rowCount()
+        self.t_entrena.insertRow(r)
+        self.t_entrena.setCellWidget(r, 0, self._combo(self._lista_tiendas(), t))
+        item = QTableWidgetItem(ruta)
+        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+        item.setToolTip(ruta)
+        self.t_entrena.setItem(r, 1, item)
+
+    def _agregar_entrenamiento(self):
+        rutas, _ = QFileDialog.getOpenFileNames(self, "Facturas de este mes de una tienda", "",
+                                                "Excel o CSV (*.xlsx *.xlsm *.csv *.txt)")
+        if not rutas:
+            return
+        ts = self._lista_tiendas()
+        # sugiere la tienda por el nombre del archivo
+        nombre = os.path.basename(rutas[0]).upper()
+        sugerida = next((t for t in reversed(ts) if any(p in nombre for p in _norm_palabras(t))), ts[0])
+        for ruta in rutas:
+            self._fila_entrenamiento(sugerida, ruta)
+
+    def _archivos_entrenamiento(self) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = {}
+        for r in range(self.t_entrena.rowCount()):
+            out.setdefault(self.t_entrena.cellWidget(r, 0).currentText(), []).append(self.t_entrena.item(r, 1).text())
+        return out
+
+    def _entrenar(self):
+        archivos = self._archivos_entrenamiento()
+        if not archivos:
+            QMessageBox.warning(self, NOMBRE, "Agrega al menos un archivo de este mes de cada tienda.")
+            return
+        try:
+            modelo = tienda.entrenar(archivos, self._lista_tiendas())
+            ev = tienda.autoevaluar(archivos, self._lista_tiendas(), self.umbral.value() / 100)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, NOMBRE, str(e))
+            return
+        self.modelo = modelo
+        try:
+            modelo.guardar()
+            tienda.guardar_config(self._config_actual())
+        except OSError:
+            pass
+        prueba = ""
+        if ev.get("probadas"):
+            prueba = (f"\n\nPrueba: separé {ev['probadas']} facturas que no usé para aprender y acerté "
+                      f"{ev['aciertos']} ({ev['aciertos'] / ev['probadas']:.0%}). De las que estaba seguro "
+                      f"({ev['seguras']}), acerté {ev['aciertos_seguros']}.")
+        self._mostrar_modelo()
+        QMessageBox.information(self, NOMBRE, "Aprendizaje listo.\n\n" + self.l_modelo.text() + prueba)
+
+    def _mostrar_modelo(self):
+        if not self.modelo:
+            self.l_modelo.setText("Todavía no aprendió. Agrega los archivos de este mes y toca «Aprender».")
+            return
+        r = self.modelo.resumen()
+        partes = [f"{t}: {r['facturas'].get(t, 0)} facturas, {r['exclusivos'].get(t, 0)} productos propios"
+                  for t in self.modelo.tiendas]
+        self.l_modelo.setText("✓ Aprendido · " + " · ".join(partes) +
+                              f" · {r['compartidos']} productos en ambas · {r['productos']} productos en total")
+
+    # ------------------------------------------------------------ pestaña: reglas
+    def _tab_reglas(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        ayuda = QLabel("Opcional. Las reglas mandan sobre lo aprendido: si una se cumple, la factura va a esa tienda "
+                       "sin preguntar (p. ej. «Establecimiento es igual a 002 → New York Performance»). Se revisan de "
+                       "arriba hacia abajo. «entre horas» se escribe 08:00-14:00.")
+        ayuda.setWordWrap(True)
+        ayuda.setObjectName("subtitulo")
+        v.addWidget(ayuda)
+        self.t_reglas = QTableWidget(0, 4)
+        self.t_reglas.setHorizontalHeaderLabels(["Campo", "Condición", "Valor", "Tienda"])
+        hh = self.t_reglas.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        v.addWidget(self.t_reglas, 1)
+        h = QHBoxLayout()
+        for texto, accion in (("Agregar regla", lambda: self._fila_regla()),
+                              ("Quitar", lambda: self._quitar_fila(self.t_reglas)),
+                              ("▲ Subir", lambda: self._mover_regla(-1)),
+                              ("▼ Bajar", lambda: self._mover_regla(1)),
+                              ("Ver valores del campo", self._ver_valores)):
+            b = QPushButton(texto)
+            b.clicked.connect(accion)
+            h.addWidget(b)
+        h.addStretch()
+        v.addLayout(h)
+        return w
+
+    def _tab_productos(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        ayuda = QLabel("Opcional. Si la base de productos tiene una columna que dice de qué tienda es cada producto, "
+                       "se usa antes que lo aprendido: si todos los productos de la factura son de una sola tienda, "
+                       "va a esa tienda.")
+        ayuda.setWordWrap(True)
+        ayuda.setObjectName("subtitulo")
+        v.addWidget(ayuda)
+        self.c_usar_prod = QCheckBox("Usar la base de productos")
+        v.addWidget(self.c_usar_prod)
+        f = QFormLayout()
+        self.prod_ruta = QLineEdit()
+        f.addRow("Archivo (.xlsx/.csv):", VentanaProceso._con_boton(self.prod_ruta, self._elegir_productos))
+        self.prod_codigo = QComboBox()
+        self.prod_tienda = QComboBox()
+        self.prod_tienda.currentTextChanged.connect(lambda _: self._cargar_valores_prod())
+        f.addRow("Columna del código:", self.prod_codigo)
+        f.addRow("Columna de la tienda:", self.prod_tienda)
+        v.addLayout(f)
+        v.addWidget(QLabel("¿A qué tienda corresponde cada valor de esa columna?"))
+        self.t_mapa = QTableWidget(0, 2)
+        self.t_mapa.setHorizontalHeaderLabels(["Valor en la base", "Tienda"])
+        self.t_mapa.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        v.addWidget(self.t_mapa, 1)
+        return w
+
+    # ------------------------------------------------------------ ayudas de tabla
+    def _lista_tiendas(self) -> list[str]:
+        ts = [t.strip() for t in self.tiendas.text().split(",") if t.strip()]
+        return list(dict.fromkeys(ts)) or ["NY Store", "New York Performance"]
+
+    def _combo(self, opciones, actual="", editable=False):
+        c = QComboBox()
+        c.setEditable(editable)
+        c.addItems(opciones)
+        if actual:
+            i = c.findText(actual)
+            if i >= 0:
+                c.setCurrentIndex(i)
+            elif editable:
+                c.setEditText(actual)
+        return c
+
+    def _fila_regla(self, regla=None):
+        r = self.t_reglas.rowCount()
+        self.t_reglas.insertRow(r)
+        regla = regla or tienda.Regla(self.campos[0] if self.campos else "", "es igual a", "", self._lista_tiendas()[0])
+        campos = list(dict.fromkeys(self.campos + ([regla.campo] if regla.campo else [])))
+        self.t_reglas.setCellWidget(r, 0, self._combo(campos, regla.campo, editable=True))
+        self.t_reglas.setCellWidget(r, 1, self._combo(tienda.OPERADORES, regla.operador))
+        self.t_reglas.setItem(r, 2, QTableWidgetItem(regla.valor))
+        self.t_reglas.setCellWidget(r, 3, self._combo(self._lista_tiendas(), regla.tienda))
+
+    def _quitar_fila(self, tabla):
+        r = tabla.currentRow()
+        if r >= 0:
+            tabla.removeRow(r)
+
+    def _reglas_de_tabla(self) -> list:
+        reglas = []
+        for r in range(self.t_reglas.rowCount()):
+            valor = self.t_reglas.item(r, 2)
+            reglas.append(tienda.Regla(
+                self.t_reglas.cellWidget(r, 0).currentText().strip(),
+                self.t_reglas.cellWidget(r, 1).currentText(),
+                (valor.text() if valor else "").strip(),
+                self.t_reglas.cellWidget(r, 3).currentText(),
+            ))
+        return reglas
+
+    def _poner_reglas(self, reglas):
+        self.t_reglas.setRowCount(0)
+        for r in reglas:
+            self._fila_regla(r)
+
+    def _mover_regla(self, paso):
+        r = self.t_reglas.currentRow()
+        reglas = self._reglas_de_tabla()
+        n = r + paso
+        if r < 0 or not 0 <= n < len(reglas):
+            return
+        reglas[r], reglas[n] = reglas[n], reglas[r]
+        self._poner_reglas(reglas)
+        self.t_reglas.selectRow(n)
+
+    def _refrescar_tiendas(self):
+        ts = self._lista_tiendas()
+        for tabla, col in ((self.t_entrena, 0), (self.t_reglas, 3)):
+            for r in range(tabla.rowCount()):
+                actual = tabla.cellWidget(r, col).currentText()
+                tabla.setCellWidget(r, col, self._combo(ts, actual))
+        for r in range(self.t_mapa.rowCount()):
+            actual = self.t_mapa.cellWidget(r, 1).currentText()
+            self.t_mapa.setCellWidget(r, 1, self._combo([tienda.IGNORAR] + ts, actual))
+
+    def _ver_valores(self):
+        r = self.t_reglas.currentRow()
+        campo = self.t_reglas.cellWidget(r, 0).currentText() if r >= 0 else ""
+        if not campo:
+            QMessageBox.information(self, NOMBRE, "Selecciona una regla para ver los valores de su campo.")
+            return
+        if not self.facturas:
+            QMessageBox.information(self, NOMBRE, "Primero elige el Excel a separar.")
+            return
+        cuenta: dict[str, int] = {}
+        for fac in self.facturas:
+            val = fac.campos.get(campo, "") or "(vacío)"
+            cuenta[val] = cuenta.get(val, 0) + 1
+        top = sorted(cuenta.items(), key=lambda x: -x[1])[:30]
+        texto = "\n".join(f"{n:>6}  {val[:90]}" for val, n in top)
+        extra = f"\n… y {len(cuenta) - 30} valores más" if len(cuenta) > 30 else ""
+        QMessageBox.information(self, NOMBRE, f"Valores de «{campo}» ({len(cuenta)} distintos):\n\n{texto}{extra}")
+
+    # ------------------------------------------------------------ archivos
+    def _elegir_entrada(self):
+        r, _ = QFileDialog.getOpenFileName(self, "Excel del proceso automático a separar", "", "Excel (*.xlsx)")
+        if r:
+            self.entrada.setText(r)
+            base, _ = os.path.splitext(r)
+            self.salida.setText(base + "_por_tienda.xlsx")
+            self._cargar_reporte()
+
+    def _elegir_salida(self):
+        r, _ = QFileDialog.getSaveFileName(self, "Guardar resultado", self.salida.text(), "Excel (*.xlsx)")
+        if r:
+            self.salida.setText(r if r.lower().endswith(".xlsx") else r + ".xlsx")
+
+    def _cargar_reporte(self):
+        ruta = self.entrada.text()
+        if not os.path.isfile(ruta):
+            return
+        try:
+            self.facturas = tienda.leer_reporte(ruta)
+        except Exception as e:  # noqa: BLE001
+            self.facturas = []
+            self.info.setText("✗ " + str(e))
+            return
+        self.campos = tienda.campos_disponibles(self.facturas) or list(tienda.CAMPOS_BASE)
+        combos: dict[str, int] = {}
+        for fac in self.facturas:
+            k = fac.campos.get("Establecimiento-Punto", "")
+            combos[k] = combos.get(k, 0) + 1
+        no_fact = sum(1 for fac in self.facturas if not fac.es_factura)
+        detalle = ", ".join(f"{k} ({n})" for k, n in sorted(combos.items()))
+        otros = f" · {no_fact} no son facturas (notas de crédito, etc.): no cuentan como salida" if no_fact else ""
+        self.info.setText(f"{len(self.facturas)} documentos · establecimiento-caja: {detalle}{otros}")
+        self._poner_reglas(self._reglas_de_tabla())
+
+    def _elegir_productos(self):
+        r, _ = QFileDialog.getOpenFileName(self, "Base de productos", "", "Tablas (*.xlsx *.xlsm *.csv *.txt)")
+        if r:
+            self.prod_ruta.setText(r)
+            self._cargar_columnas_prod()
+
+    def _cargar_columnas_prod(self, codigo="", col_tienda=""):
+        try:
+            cols = tienda.columnas_productos(self.prod_ruta.text())
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, NOMBRE, f"No se pudo leer la base de productos:\n{e}")
+            return
+        self.c_usar_prod.setChecked(True)
+        for combo, actual, pistas in ((self.prod_codigo, codigo, ("COD",)),
+                                      (self.prod_tienda, col_tienda, ("SUC", "TIENDA", "DEPOS", "LOCAL"))):
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(cols)
+            elegido = actual if actual in cols else next(
+                (c for c in cols if any(p in c.upper() for p in pistas)), cols[0] if cols else "")
+            combo.setCurrentText(elegido)
+            combo.blockSignals(False)
+        self._cargar_valores_prod()
+
+    def _cargar_valores_prod(self):
+        if not os.path.isfile(self.prod_ruta.text()) or not self.prod_tienda.currentText():
+            return
+        try:
+            valores = tienda.valores_columna(self.prod_ruta.text(), self.prod_tienda.currentText())
+        except Exception:  # noqa: BLE001
+            return
+        previo = self._mapa_de_tabla() or self.cfg.productos_mapa
+        self.t_mapa.setRowCount(0)
+        ts = self._lista_tiendas()
+        for val in valores:
+            r = self.t_mapa.rowCount()
+            self.t_mapa.insertRow(r)
+            item = QTableWidgetItem(val)
+            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self.t_mapa.setItem(r, 0, item)
+            sugerida = previo.get(val) or tienda.IGNORAR
+            self.t_mapa.setCellWidget(r, 1, self._combo([tienda.IGNORAR] + ts, sugerida))
+
+    def _mapa_de_tabla(self) -> dict:
+        return {self.t_mapa.item(r, 0).text(): self.t_mapa.cellWidget(r, 1).currentText()
+                for r in range(self.t_mapa.rowCount())}
+
+    def _poner_productos(self):
+        self.prod_ruta.setText(self.cfg.productos_ruta)
+        if os.path.isfile(self.cfg.productos_ruta):
+            self._cargar_columnas_prod(self.cfg.productos_col_codigo, self.cfg.productos_col_tienda)
+        self.c_usar_prod.setChecked(self.cfg.usar_productos)
+
+    # ------------------------------------------------------------ separar
+    def _config_actual(self):
+        return tienda.ConfigTiendas(
+            tiendas=self._lista_tiendas(),
+            reglas=self._reglas_de_tabla(),
+            usar_productos=self.c_usar_prod.isChecked(),
+            productos_ruta=self.prod_ruta.text(),
+            productos_col_codigo=self.prod_codigo.currentText(),
+            productos_col_tienda=self.prod_tienda.currentText(),
+            productos_mapa=self._mapa_de_tabla(),
+            entrenamiento=self._archivos_entrenamiento(),
+            umbral=self.umbral.value(),
+            aprender_decisiones=self.c_aprender.isChecked(),
+        )
+
+    def _comprobar(self):
+        if not self.facturas:
+            if not os.path.isfile(self.entrada.text()):
+                self._elegir_entrada()
+            else:
+                self._cargar_reporte()
+            if not self.facturas:
+                return
+        cfg = self._config_actual()
+        for i, r in enumerate(cfg.reglas, 1):
+            err = tienda.validar_regla(r)
+            if err:
+                QMessageBox.warning(self, NOMBRE, f"Regla {i}: {err}")
+                self.tabs.setCurrentIndex(1)
+                return
+        if cfg.usar_productos and not os.path.isfile(cfg.productos_ruta):
+            QMessageBox.warning(self, NOMBRE, "Elige el archivo de la base de productos o desmarca su uso.")
+            return
+        if self.modelo is None and not cfg.reglas and not cfg.usar_productos:
+            QMessageBox.warning(self, NOMBRE, "Primero el robot tiene que aprender: agrega los archivos de este mes "
+                                              "de cada tienda y toca «Aprender».")
+            self.tabs.setCurrentIndex(0)
+            return
+        if self.modelo is not None and set(self.modelo.tiendas) != set(cfg.tiendas):
+            QMessageBox.warning(self, NOMBRE, "Cambiaste los nombres de las tiendas: vuelve a tocar «Aprender».")
+            self.tabs.setCurrentIndex(0)
+            return
+        if not self.salida.text().lower().endswith(".xlsx"):
+            QMessageBox.warning(self, NOMBRE, "El archivo de salida debe terminar en .xlsx")
+            return
+        try:
+            tienda.guardar_config(cfg)
+        except OSError:
+            pass
+        self.cfg = cfg
+        self.b_comprobar.setEnabled(False)
+        self.b_abrir.setEnabled(False)
+        self.estado.setText("Separando por tienda…")
+        facturas, modelo = self.facturas, self.modelo
+
+        def tarea():
+            try:
+                productos = tienda.cargar_productos(cfg) if cfg.usar_productos else None
+                self.senales.clasificado.emit(tienda.clasificar_con_modelo(facturas, cfg, modelo, productos))
+            except Exception as e:  # noqa: BLE001
+                self.senales.error.emit(str(e))
+
+        self.hilo = threading.Thread(target=tarea, daemon=True)
+        self.hilo.start()
+
+    def _revisar(self, resultados):
+        dudosas = [r for r in resultados if r.revisar]
+        manuales = 0
+        if dudosas:
+            dlg = DialogoRevision(self, dudosas, self.cfg.tiendas)
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                self.b_comprobar.setEnabled(True)
+                self.estado.setText("Cancelado: no se generó el Excel.")
+                return
+            aprender = self.modelo if (self.c_aprender.isChecked() and self.modelo is not None) else None
+            manuales = tienda.aplicar_decisiones(resultados, dlg.decisiones(), aprender)
+            if aprender is not None and manuales:
+                try:
+                    self.modelo.guardar()
+                    self._mostrar_modelo()
+                except OSError:
+                    pass
+        salida, tiendas = self.salida.text(), self.cfg.tiendas
+
+        def tarea():
+            try:
+                tienda.escribir_salida(resultados, salida, tiendas)
+                self.senales.listo.emit((tienda.resumen(resultados, tiendas), len(dudosas), manuales))
+            except Exception as e:  # noqa: BLE001
+                self.senales.error.emit(str(e))
+
+        self.hilo = threading.Thread(target=tarea, daemon=True)
+        self.hilo.start()
+
+    def _listo(self, datos):
+        cuenta, dudosas, manuales = datos
+        self.b_comprobar.setEnabled(True)
+        self.b_abrir.setEnabled(os.path.isfile(self.salida.text()))
+        partes = " · ".join(f"{t}: {n}" for t, n in cuenta.items())
+        self.estado.setText(f"Terminado. {partes}")
+        texto = f"Listo.\n\n{partes}"
+        if dudosas:
+            texto += f"\n\nEl robot dudó en {dudosas} factura(s); decidiste {manuales}."
+        if cuenta.get(tienda.SIN_DETERMINAR):
+            texto += (f"\n{cuenta[tienda.SIN_DETERMINAR]} quedaron sin tienda: están en la hoja «Revisar a mano».")
+        QMessageBox.information(self, NOMBRE, texto)
+
+    def _error(self, msg):
+        self.b_comprobar.setEnabled(True)
+        self.estado.setText("Error.")
+        QMessageBox.critical(self, NOMBRE, msg)
+
+    def ocupada(self) -> bool:
+        return bool(self.hilo and self.hilo.is_alive())
+
+    def closeEvent(self, ev):
+        try:
+            tienda.guardar_config(self._config_actual())
+        except OSError:
+            pass
+        ev.accept()
+
+
+def _norm_palabras(texto: str) -> list[str]:
+    """Palabras distintivas del nombre de una tienda, para reconocerla en un nombre de archivo."""
+    comunes = {"NEW", "YORK", "NY", "STORE", "TIENDA", "LA", "EL", "DE"}
+    ws = [w for w in tienda._norm(texto).split() if len(w) >= 3]
+    propias = [w for w in ws if w not in comunes]
+    return propias or ws
+
+
+# =====================================================================
 #  Ventana principal
 # =====================================================================
 class BuscadorUpdate(QObject):
@@ -462,8 +1104,8 @@ class Principal(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(TITULO)
-        self.setFixedSize(600, 400)
-        self.ventanas: dict[type, VentanaProceso] = {}
+        self.setFixedSize(620, 500)
+        self.ventanas: dict[type, QMainWindow] = {}
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -481,6 +1123,7 @@ class Principal(QMainWindow):
         for clase, detalle in (
             (VentanaAutomatica, "Web service SIFEN con el certificado de la empresa. Sin intervención."),
             (VentanaSemiautomatica, "RPA en el navegador sobre e-Kuatia. Tú resuelves el CAPTCHA de cada factura."),
+            (VentanaTiendas, "Aprende qué vende cada tienda y separa las facturas por tienda para la salida de inventario."),
         ):
             b = QPushButton(clase.titulo)
             b.setObjectName("grande")

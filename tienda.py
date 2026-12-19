@@ -1,0 +1,884 @@
+"""Comprobador de tienda.
+
+Lee el Excel del proceso automático (hojas "Detalle" y "Campos"), decide
+a qué tienda corresponde cada factura y genera un Excel con la salida de
+inventario por tienda, pensado como entrada del RPA de salida manual.
+
+La tienda se decide con, en este orden:
+1. Reglas: «campo + condición + valor → tienda» (p. ej. dEst es igual a 002,
+   dInfoEmi contiene CENTRO, Hora entre 14:00-22:00). Gana la primera que cumpla.
+2. Base de productos (opcional): si todos los productos de la factura que
+   figuran en la base pertenecen a una sola tienda.
+3. Si nada decide: «Sin determinar», para revisar a mano.
+
+`aprender` propone reglas a partir de unas pocas facturas de las que se
+conoce la tienda, comparando todos los campos de la factura.
+"""
+from __future__ import annotations
+
+import csv
+import json
+import os
+import re
+import unicodedata
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+SIN_DETERMINAR = "Sin determinar"
+IGNORAR = "(ignorar)"
+
+OPERADORES = ["es igual a", "contiene", "empieza con", "termina con", "entre horas", "expresión regular"]
+
+# Campos que siempre existen (calculados desde la hoja Detalle o el CDC).
+CAMPOS_BASE = ["Establecimiento", "Punto Exp.", "Establecimiento-Punto", "Tipo Documento", "Hora",
+               "RUC Cliente", "Cliente", "Nro. Factura"]
+
+# Campos que no sirven para distinguir tiendas (únicos por factura o montos).
+_CAMPOS_NO_INFORMATIVOS = {
+    "Id", "dNumDoc", "Nro. Factura", "dCodSeg", "dDVId", "dFecFirma", "dFeEmiDE", "dTotGralOpe",
+    "dCarQR", "DigestValue", "SignatureValue", "X509Certificate",
+}
+_PREFIJOS_MONTO = ("dTot", "dSub", "dIVA", "dLiq", "dBaseGrav", "dDesc", "dAnt", "dRedon", "dComi", "dPorc")
+
+
+# ------------------------------------------------------------------ modelos
+@dataclass
+class Regla:
+    campo: str
+    operador: str
+    valor: str
+    tienda: str
+
+    def describir(self) -> str:
+        return f"{self.campo} {self.operador} «{self.valor}» → {self.tienda}"
+
+
+@dataclass
+class ConfigTiendas:
+    tiendas: list[str] = field(default_factory=lambda: ["NY Store", "New York Performance"])
+    reglas: list[Regla] = field(default_factory=list)
+    usar_productos: bool = False
+    productos_ruta: str = ""
+    productos_col_codigo: str = ""
+    productos_col_tienda: str = ""
+    productos_mapa: dict[str, str] = field(default_factory=dict)  # valor de la columna -> tienda
+    entrenamiento: dict[str, list[str]] = field(default_factory=dict)  # tienda -> archivos de este mes
+    umbral: int = 80              # % de seguridad mínimo; por debajo se pide revisión manual
+    aprender_decisiones: bool = True
+
+    def a_json(self) -> str:
+        return json.dumps(asdict(self), ensure_ascii=False, indent=2)
+
+    @classmethod
+    def desde_json(cls, texto: str) -> "ConfigTiendas":
+        d = json.loads(texto)
+        d["reglas"] = [Regla(**r) for r in d.get("reglas", [])]
+        campos = {f for f in cls.__dataclass_fields__}
+        return cls(**{k: v for k, v in d.items() if k in campos})
+
+
+def _carpeta_datos() -> Path:
+    base = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), ".config")
+    return Path(base) / "ConsultaEkuatia"
+
+
+def ruta_config() -> Path:
+    return _carpeta_datos() / "tiendas.json"
+
+
+def ruta_modelo() -> Path:
+    return _carpeta_datos() / "modelo_tiendas.json"
+
+
+def cargar_config(ruta: Path | None = None) -> ConfigTiendas:
+    ruta = ruta or ruta_config()
+    try:
+        return ConfigTiendas.desde_json(ruta.read_text("utf-8"))
+    except (OSError, ValueError, TypeError, KeyError):
+        return ConfigTiendas()
+
+
+def guardar_config(cfg: ConfigTiendas, ruta: Path | None = None):
+    ruta = ruta or ruta_config()
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    ruta.write_text(cfg.a_json(), "utf-8")
+
+
+@dataclass
+class FacturaT:
+    cdc: str
+    numero: str = ""
+    fecha: str = ""
+    cliente: str = ""
+    total: object = None
+    campos: dict[str, str] = field(default_factory=dict)
+    items: list[dict] = field(default_factory=list)
+
+    @property
+    def es_factura(self) -> bool:
+        """Solo las facturas (no notas de crédito, remisiones, etc.) son salida de inventario."""
+        tipo = self.campos.get("Tipo Documento", "").lower()
+        return (not tipo) or tipo.startswith("factura")
+
+
+@dataclass
+class Resultado:
+    factura: FacturaT
+    tienda: str
+    motivo: str
+    seguridad: float | None = None        # 0..1; None = decidido por regla o a mano
+    sugerida: str = ""                    # lo que propuso el modelo
+    probabilidades: dict[str, float] = field(default_factory=dict)
+    revisar: bool = False                 # el modelo no estaba seguro
+
+
+# ------------------------------------------------------------ normalizar
+def _norm(texto) -> str:
+    """Mayúsculas, sin tildes y sin espacios extra, para comparar."""
+    t = unicodedata.normalize("NFKD", str(texto if texto is not None else ""))
+    t = "".join(c for c in t if not unicodedata.combining(c))
+    return re.sub(r"\s+", " ", t).strip().upper()
+
+
+def _clave_codigo(codigo) -> str:
+    """Código de producto comparable: sin espacios ni ceros a la izquierda si es numérico."""
+    t = _norm(codigo)
+    if isinstance(codigo, float) and codigo.is_integer():
+        t = str(int(codigo))
+    return t.lstrip("0") or t if t.isdigit() else t
+
+
+def _clave_numero(numero: str) -> str:
+    """001-002-0000123 y 1-2-123 son la misma factura."""
+    partes = re.findall(r"\d+", str(numero))
+    return "-".join(str(int(p)) for p in partes) if len(partes) == 3 else ""
+
+
+def _a_minutos(hora: str) -> int | None:
+    m = re.match(r"\s*(\d{1,2})[:.](\d{2})", str(hora))
+    return int(m.group(1)) * 60 + int(m.group(2)) if m else None
+
+
+# ------------------------------------------------------------ leer reporte
+def leer_reporte(ruta: str) -> list[FacturaT]:
+    """Lee el Excel del proceso automático. Omite las filas con error."""
+    from openpyxl import load_workbook
+
+    wb = load_workbook(ruta, read_only=True, data_only=True)
+    if "Detalle" not in wb.sheetnames:
+        raise ValueError("El Excel no tiene la hoja «Detalle». Usa el reporte del proceso automático (SIFEN).")
+    filas = wb["Detalle"].iter_rows(values_only=True)
+    cab = [str(c or "").strip() for c in next(filas, [])]
+    if "CDC" not in cab:
+        raise ValueError("La hoja «Detalle» no tiene la columna CDC.")
+    col = {nombre: i for i, nombre in enumerate(cab)}
+
+    def v(fila, nombre, defecto=""):
+        i = col.get(nombre)
+        return fila[i] if i is not None and i < len(fila) and fila[i] is not None else defecto
+
+    facturas: dict[str, FacturaT] = {}
+    for fila in filas:
+        cdc = str(v(fila, "CDC")).strip()
+        if not cdc:
+            continue
+        if str(v(fila, "Estado")).startswith("Error"):
+            continue
+        f = facturas.get(cdc)
+        if f is None:
+            numero = str(v(fila, "Nro. Factura"))
+            partes = numero.split("-")
+            est = str(v(fila, "Establecimiento")) or (partes[0] if len(partes) == 3 else (cdc[11:14] if len(cdc) == 44 else ""))
+            pun = str(v(fila, "Punto Exp.")) or (partes[1] if len(partes) == 3 else (cdc[14:17] if len(cdc) == 44 else ""))
+            fecha = str(v(fila, "Fecha"))
+            hora = str(v(fila, "Hora"))
+            if not hora:
+                m = re.search(r"[T ](\d{2}:\d{2})", fecha)
+                hora = m.group(1) if m else ""
+            tipo = str(v(fila, "Tipo Documento"))
+            if not tipo and len(cdc) == 44:
+                import facturas_core
+                tipo = facturas_core.tipo_documento(cdc)
+            f = facturas[cdc] = FacturaT(
+                cdc=cdc, numero=numero, fecha=fecha, cliente=str(v(fila, "Cliente")),
+                total=v(fila, "Total Factura", None),
+                campos={
+                    "Establecimiento": est, "Punto Exp.": pun, "Establecimiento-Punto": f"{est}-{pun}",
+                    "Tipo Documento": tipo, "Hora": hora, "RUC Cliente": str(v(fila, "RUC Cliente")),
+                    "Cliente": str(v(fila, "Cliente")), "Nro. Factura": numero,
+                },
+            )
+        codigo = v(fila, "Código Producto")
+        desc = v(fila, "Descripción")
+        if codigo != "" or desc != "":
+            f.items.append({
+                "codigo": codigo, "descripcion": desc, "cantidad": v(fila, "Cantidad", None),
+                "unidad": v(fila, "Unidad"),
+            })
+
+    if "Campos" in wb.sheetnames:
+        filas = wb["Campos"].iter_rows(values_only=True)
+        cab = [str(c or "").strip() for c in next(filas, [])]
+        for fila in filas:
+            if not fila or not fila[0]:
+                continue
+            f = facturas.get(str(fila[0]).strip())
+            if f is None:
+                continue
+            for nombre, valor in zip(cab[1:], fila[1:]):
+                if nombre and valor not in (None, "") and nombre not in f.campos:
+                    f.campos[nombre] = str(valor)
+    wb.close()
+    return list(facturas.values())
+
+
+def campos_disponibles(facturas: list[FacturaT]) -> list[str]:
+    """Campos presentes en al menos una factura, los útiles primero."""
+    todos: dict[str, int] = {}
+    for f in facturas:
+        for k, valor in f.campos.items():
+            if valor not in ("", None):
+                todos[k] = todos.get(k, 0) + 1
+    import facturas_core
+    primero = CAMPOS_BASE + facturas_core.CAMPOS_PRIMERO
+    orden = [k for k in dict.fromkeys(primero) if k in todos]
+    return orden + sorted(k for k in todos if k not in orden)
+
+
+# ------------------------------------------------------------ productos
+def _leer_tabla(ruta: str) -> tuple[list[str], list[tuple]]:
+    """Encabezados y filas de un .xlsx/.xlsm/.csv/.txt."""
+    p = Path(ruta)
+    if p.suffix.lower() in (".xlsx", ".xlsm"):
+        from openpyxl import load_workbook
+
+        wb = load_workbook(p, read_only=True, data_only=True)
+        ws = wb.worksheets[0]
+        filas = [tuple(f) for f in ws.iter_rows(values_only=True)]
+        wb.close()
+    else:
+        raw = p.read_bytes()
+        for enc in ("utf-8-sig", "latin-1"):
+            try:
+                texto = raw.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        lineas = texto.splitlines()
+        # separador: el que más aparece en las primeras líneas (tolera un título arriba)
+        muestra = [l for l in lineas[:50] if l.strip()]
+        sep = max(",;\t|", key=lambda s: (sum(1 for l in muestra if s in l), sum(l.count(s) for l in muestra)))
+        filas = [tuple(f) for f in csv.reader(lineas, delimiter=sep)]
+    # el encabezado es la primera fila con al menos 2 celdas con texto
+    for i, f in enumerate(filas):
+        if sum(1 for c in f if str(c or "").strip()) >= 2:
+            cab = [str(c or "").strip() for c in f]
+            return cab, filas[i + 1:]
+    raise ValueError("No se encontró la fila de encabezados en la base de productos.")
+
+
+def columnas_productos(ruta: str) -> list[str]:
+    return [c for c in _leer_tabla(ruta)[0] if c]
+
+
+def valores_columna(ruta: str, columna: str, limite: int = 200) -> list[str]:
+    cab, filas = _leer_tabla(ruta)
+    i = cab.index(columna)
+    vistos: dict[str, None] = {}
+    for f in filas:
+        if i < len(f) and str(f[i] or "").strip():
+            vistos.setdefault(str(f[i]).strip(), None)
+            if len(vistos) >= limite:
+                break
+    return list(vistos)
+
+
+def cargar_productos(cfg: ConfigTiendas) -> dict[str, set[str]]:
+    """{código normalizado: {tiendas}} según la base de productos y el mapa elegido."""
+    cab, filas = _leer_tabla(cfg.productos_ruta)
+    try:
+        ic = cab.index(cfg.productos_col_codigo)
+        it = cab.index(cfg.productos_col_tienda)
+    except ValueError as e:
+        raise ValueError("Elige las columnas de código y de tienda de la base de productos.") from e
+    mapa = {_norm(k): t for k, t in cfg.productos_mapa.items()}
+    res: dict[str, set[str]] = {}
+    for f in filas:
+        if max(ic, it) >= len(f):
+            continue
+        codigo = _clave_codigo(f[ic])
+        tienda = mapa.get(_norm(f[it]))
+        if codigo and tienda and tienda != IGNORAR:
+            res.setdefault(codigo, set()).add(tienda)
+    return res
+
+
+# ------------------------------------------------------------ reglas
+def cumple(regla: Regla, f: FacturaT) -> bool:
+    valor = f.campos.get(regla.campo) or {"Nro. Factura": f.numero, "Cliente": f.cliente}.get(regla.campo, "")
+    if valor in ("", None):
+        return False
+    a, b = _norm(valor), _norm(regla.valor)
+    op = regla.operador
+    if op == "es igual a":
+        if a == b:
+            return True
+        return a.isdigit() and b.isdigit() and int(a) == int(b)  # 002 == 2
+    if op == "contiene":
+        return bool(b) and b in a
+    if op == "empieza con":
+        return bool(b) and a.startswith(b)
+    if op == "termina con":
+        return bool(b) and a.endswith(b)
+    if op == "entre horas":
+        m = re.match(r"\s*(\d{1,2}[:.]\d{2})\s*-\s*(\d{1,2}[:.]\d{2})\s*$", regla.valor)
+        h = _a_minutos(valor)
+        if not m or h is None:
+            return False
+        ini, fin = _a_minutos(m.group(1)), _a_minutos(m.group(2))
+        return ini <= h <= fin if ini <= fin else (h >= ini or h <= fin)  # cruza medianoche
+    if op == "expresión regular":
+        try:
+            return re.search(regla.valor, str(valor), re.I) is not None
+        except re.error:
+            return False
+    return False
+
+
+def validar_regla(regla: Regla) -> str | None:
+    """Mensaje de error si la regla está mal escrita, o None."""
+    if not regla.campo:
+        return "Falta el campo."
+    if regla.operador not in OPERADORES:
+        return f"Condición desconocida: {regla.operador}"
+    if not str(regla.valor).strip():
+        return "Falta el valor."
+    if not regla.tienda:
+        return "Falta la tienda."
+    if regla.operador == "entre horas" and not re.match(r"\s*\d{1,2}[:.]\d{2}\s*-\s*\d{1,2}[:.]\d{2}\s*$", regla.valor):
+        return "Para «entre horas» escribe el rango así: 08:00-14:00"
+    if regla.operador == "expresión regular":
+        try:
+            re.compile(regla.valor)
+        except re.error as e:
+            return f"Expresión regular inválida: {e}"
+    return None
+
+
+def clasificar(facturas: list[FacturaT], cfg: ConfigTiendas,
+               productos: dict[str, set[str]] | None = None) -> list[Resultado]:
+    resultados = []
+    for f in facturas:
+        tienda, motivo = None, ""
+        for i, r in enumerate(cfg.reglas, 1):
+            if cumple(r, f):
+                tienda, motivo = r.tienda, f"Regla {i}: {r.campo} {r.operador} «{r.valor}»"
+                break
+        if tienda is None and productos:
+            encontradas: dict[str, int] = {}
+            conocidos = 0
+            for it in f.items:
+                ts = productos.get(_clave_codigo(it.get("codigo")))
+                if ts:
+                    conocidos += 1
+                    for t in ts:
+                        encontradas[t] = encontradas.get(t, 0) + 1
+            unicas = [t for t, n in encontradas.items() if n == conocidos]
+            if conocidos and len(encontradas) == 1:
+                tienda = next(iter(encontradas))
+                motivo = f"Productos: {conocidos} de {len(f.items)} ítem(s) solo se venden en {tienda}"
+            elif conocidos and len(unicas) == 1 and len(encontradas) > 1:
+                # todos los productos conocidos están en esa tienda (y algunos también en otras)
+                tienda = unicas[0]
+                motivo = f"Productos: la única tienda que tiene todos los ítems es {tienda}"
+            elif encontradas:
+                motivo = "Productos de varias tiendas: " + ", ".join(sorted(encontradas))
+        if tienda is None:
+            tienda, motivo = SIN_DETERMINAR, motivo or "Ninguna regla cumplió"
+        resultados.append(Resultado(f, tienda, motivo))
+    return resultados
+
+
+# ------------------------------------------------------------ aprender
+@dataclass
+class Sugerencia:
+    titulo: str
+    reglas: list[Regla]
+    cubre: int        # facturas del reporte a las que les asigna tienda
+    total: int        # facturas del reporte
+    aciertos: str     # p. ej. "4/4 ejemplos"
+    nota: str = ""
+
+
+def _informativo(campo: str) -> bool:
+    return campo not in _CAMPOS_NO_INFORMATIVOS and not campo.startswith(_PREFIJOS_MONTO)
+
+
+def buscar_ejemplos(facturas: list[FacturaT], ejemplos: dict[str, str]) -> tuple[list[tuple[FacturaT, str]], list[str]]:
+    """Relaciona cada ejemplo (CDC o Nro. de factura) con su factura del reporte."""
+    por_cdc = {f.cdc: f for f in facturas}
+    por_num = {_clave_numero(f.numero): f for f in facturas if _clave_numero(f.numero)}
+    pares, faltan = [], []
+    for clave, tienda in ejemplos.items():
+        k = re.sub(r"\s", "", str(clave))
+        f = por_cdc.get(k) or por_num.get(_clave_numero(k))
+        if f is None:
+            faltan.append(clave)
+        else:
+            pares.append((f, tienda))
+    return pares, faltan
+
+
+def aprender(facturas: list[FacturaT], ejemplos: dict[str, str], max_sugerencias: int = 8) -> list[Sugerencia]:
+    """Propone reglas comparando todos los campos de las facturas de ejemplo."""
+    pares, faltan = buscar_ejemplos(facturas, ejemplos)
+    if faltan:
+        raise ValueError("No encontré en el reporte estas facturas de ejemplo: " + ", ".join(map(str, faltan)))
+    tiendas = sorted({t for _, t in pares})
+    if len(tiendas) < 2:
+        raise ValueError("Necesito al menos una factura de ejemplo de cada tienda (mínimo 2 tiendas).")
+
+    campos = sorted({k for f, _ in pares for k in f.campos if _informativo(k)})
+    sugerencias: list[Sugerencia] = []
+
+    def evaluar(titulo, reglas, nota=""):
+        cfg = ConfigTiendas(tiendas=tiendas, reglas=reglas)
+        res = clasificar(facturas, cfg)
+        cubre = sum(1 for r in res if r.tienda != SIN_DETERMINAR)
+        ok = sum(1 for f, t in pares if clasificar([f], cfg)[0].tienda == t)
+        if ok == len(pares):
+            sugerencias.append(Sugerencia(titulo, reglas, cubre, len(facturas), f"{ok}/{len(pares)} ejemplos", nota))
+
+    for campo in campos:
+        por_tienda: dict[str, set[str]] = {t: set() for t in tiendas}
+        completo = True
+        for f, t in pares:
+            valor = f.campos.get(campo, "")
+            if valor in ("", None):
+                completo = False
+                break
+            por_tienda[t].add(_norm(valor))
+        if not completo:
+            continue
+
+        # a) valor exacto: cada tienda tiene sus propios valores, sin compartir
+        todos = [v for vs in por_tienda.values() for v in vs]
+        if len(todos) == len(set(todos)) and all(len(vs) <= 3 for vs in por_tienda.values()):
+            reglas = [Regla(campo, "es igual a", v, t) for t in tiendas for v in sorted(por_tienda[t])]
+            nota = ""
+            if all(len(vs) == 1 for vs in por_tienda.values()):
+                nota = "Cada tienda tiene un valor propio."
+            evaluar(f"«{campo}» distingue las tiendas", reglas, nota)
+
+        # b) texto libre: palabras que aparecen en todos los ejemplos de una tienda y en ninguno de las otras
+        if campo != "Hora":
+            palabras = {t: None for t in tiendas}
+            for f, t in pares:
+                ws = set(re.findall(r"[A-Z0-9]{2,}", _norm(f.campos.get(campo, ""))))
+                palabras[t] = ws if palabras[t] is None else (palabras[t] & ws)
+            propias = {}
+            for t in tiendas:
+                otras = set().union(*(palabras[o] or set() for o in tiendas if o != t))
+                exclusivas = sorted((palabras[t] or set()) - otras, key=lambda w: (-len(w), w))
+                if exclusivas:
+                    propias[t] = exclusivas[0]
+            if len(propias) == len(tiendas) and not (len(todos) == len(set(todos)) and len(set(todos)) == len(tiendas)):
+                reglas = [Regla(campo, "contiene", propias[t], t) for t in tiendas]
+                evaluar(f"«{campo}» contiene una palabra propia de cada tienda", reglas)
+
+        # c) horario: rangos de hora que no se pisan
+        if campo == "Hora":
+            rangos = {}
+            for t in tiendas:
+                ms = [_a_minutos(f.campos.get("Hora", "")) for f, tt in pares if tt == t]
+                if None in ms:
+                    break
+                rangos[t] = (min(ms), max(ms))
+            else:
+                orden = sorted(rangos.items(), key=lambda x: x[1][0])
+                if all(orden[i][1][1] < orden[i + 1][1][0] for i in range(len(orden) - 1)):
+                    reglas = [Regla("Hora", "entre horas",
+                                    f"{a // 60:02d}:{a % 60:02d}-{b // 60:02d}:{b % 60:02d}", t)
+                              for t, (a, b) in orden]
+                    evaluar("Horario de emisión distinto en cada tienda", reglas,
+                            "Débil: se basa solo en la hora de los ejemplos; revisa con más ejemplos.")
+
+    sugerencias.sort(key=lambda s: (bool(s.nota.startswith("Débil")), -s.cubre, len(s.reglas)))
+    vistos, unicas = set(), []
+    for s in sugerencias:
+        clave = tuple((r.campo, r.operador, r.valor, r.tienda) for r in s.reglas)
+        if clave not in vistos:
+            vistos.add(clave)
+            unicas.append(s)
+    return unicas[:max_sugerencias]
+
+
+# ------------------------------------------------------------ salida
+def _num(x):
+    if isinstance(x, (int, float)):
+        return x
+    try:
+        return float(str(x).replace(",", "."))
+    except (TypeError, ValueError):
+        return None
+
+
+def _hoja(nombre: str, usados: set) -> str:
+    n = re.sub(r"[\[\]:*?/\\]", "-", nombre)[:31] or "Hoja"
+    base, i = n, 2
+    while n.lower() in usados:
+        sufijo = f" ({i})"
+        n = base[:31 - len(sufijo)] + sufijo
+        i += 1
+    usados.add(n.lower())
+    return n
+
+
+def escribir_salida(resultados: list[Resultado], ruta: str, tiendas: list[str]):
+    """Excel para el RPA de salida de inventario, una hoja por tienda."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    wb = Workbook()
+    usados: set = set()
+
+    def hoja(nombre, cab, anchos, primera=False):
+        ws = wb.active if primera else wb.create_sheet()
+        ws.title = _hoja(nombre, usados)
+        ws.append(cab)
+        for i, ancho in enumerate(anchos, 1):
+            c = ws.cell(row=1, column=i)
+            c.font = Font(bold=True, color="FFFFFF")
+            c.fill = PatternFill("solid", fgColor="1F4E78")
+            ws.column_dimensions[get_column_letter(i)].width = ancho
+        ws.freeze_panes = "A2"
+        return ws
+
+    orden = list(dict.fromkeys(tiendas + [r.tienda for r in resultados if r.tienda != SIN_DETERMINAR]))
+
+    # Resumen
+    res = hoja("Resumen", ["Tienda", "Facturas", "Ítems", "Unidades a dar de salida",
+                           "Otros documentos (no salida)"], [24, 12, 10, 24, 28], primera=True)
+    for t in orden + [SIN_DETERMINAR]:
+        rs = [r for r in resultados if r.tienda == t]
+        fact = [r for r in rs if r.factura.es_factura]
+        unidades = sum(_num(it.get("cantidad")) or 0 for r in fact for it in r.factura.items)
+        res.append([t, len(fact), sum(len(r.factura.items) for r in fact), unidades, len(rs) - len(fact)])
+
+    # Una hoja de salida por tienda (solo facturas, agrupado por producto)
+    for t in orden:
+        ws = hoja(f"Salida {t}", ["Código", "Descripción", "Unidad", "Cantidad", "Facturas", "Nros. de factura"],
+                  [18, 44, 10, 12, 10, 60])
+        agrupado: dict[str, dict] = {}
+        for r in resultados:
+            if r.tienda != t or not r.factura.es_factura:
+                continue
+            for it in r.factura.items:
+                clave = _clave_codigo(it.get("codigo")) or "DESC:" + _norm(it.get("descripcion"))
+                g = agrupado.setdefault(clave, {"codigo": it.get("codigo"), "desc": it.get("descripcion"),
+                                                "unidad": it.get("unidad"), "cant": 0, "nros": []})
+                g["cant"] += _num(it.get("cantidad")) or 0
+                if r.factura.numero not in g["nros"]:
+                    g["nros"].append(r.factura.numero)
+        for g in sorted(agrupado.values(), key=lambda g: str(g["codigo"])):
+            ws.append([g["codigo"], g["desc"], g["unidad"], g["cant"], len(g["nros"]),
+                       ", ".join(g["nros"])[:32000]])
+
+    # Facturas con su tienda y motivo
+    wf = hoja("Facturas", ["CDC", "Nro. Factura", "Fecha", "Tipo Documento", "Cliente", "Total", "Tienda",
+                           "Seguridad", "Sugerencia del robot", "Motivo"],
+              [48, 18, 20, 26, 30, 14, 22, 11, 22, 70])
+    for r in resultados:
+        f = r.factura
+        wf.append([f.cdc, f.numero, f.fecha, f.campos.get("Tipo Documento", ""), f.cliente, f.total,
+                   r.tienda, r.seguridad, r.sugerida, r.motivo])
+    for (c,) in wf.iter_rows(min_row=2, min_col=8, max_col=8):
+        c.number_format = "0%"
+    wf.auto_filter.ref = wf.dimensions
+
+    # Detalle por ítem (para el RPA si necesita ir factura por factura)
+    wd = hoja("Detalle", ["Tienda", "CDC", "Nro. Factura", "Fecha", "Tipo Documento", "Código", "Descripción",
+                          "Cantidad", "Unidad"], [18, 48, 18, 20, 26, 18, 44, 12, 10])
+    for r in resultados:
+        f = r.factura
+        for it in f.items:
+            wd.append([r.tienda, f.cdc, f.numero, f.fecha, f.campos.get("Tipo Documento", ""), it.get("codigo"),
+                       it.get("descripcion"), _num(it.get("cantidad")), it.get("unidad")])
+    wd.auto_filter.ref = wd.dimensions
+
+    # Para revisar a mano: las que quedaron sin tienda
+    sin = [r for r in resultados if r.tienda == SIN_DETERMINAR]
+    if sin:
+        ws = hoja("Revisar a mano", ["CDC", "Nro. Factura", "Fecha", "Cliente", "Total", "Sugerencia del robot",
+                                     "Seguridad", "Productos", "Motivo"],
+                  [48, 18, 20, 30, 14, 22, 11, 70, 60])
+        for r in sin:
+            prods = "; ".join(f"{it.get('cantidad')} x {it.get('descripcion') or it.get('codigo')}"
+                              for it in r.factura.items)[:32000]
+            ws.append([r.factura.cdc, r.factura.numero, r.factura.fecha, r.factura.cliente, r.factura.total,
+                       r.sugerida, r.seguridad, prods, r.motivo])
+        for (c,) in ws.iter_rows(min_row=2, min_col=7, max_col=7):
+            c.number_format = "0%"
+
+    os.makedirs(os.path.dirname(os.path.abspath(ruta)), exist_ok=True)
+    wb.save(ruta)
+
+
+def resumen(resultados: list[Resultado], tiendas: list[str]) -> dict[str, int]:
+    cuenta = {t: 0 for t in tiendas}
+    cuenta[SIN_DETERMINAR] = 0
+    for r in resultados:
+        cuenta[r.tienda] = cuenta.get(r.tienda, 0) + 1
+    return cuenta
+
+
+# =====================================================================
+#  Aprendizaje: qué se vende en cada tienda
+# =====================================================================
+#
+# Se entrena con facturas de las que se sabe la tienda (p. ej. las de este
+# mes, generadas por el proceso automático por separado para cada tienda).
+# Aprende, por tienda, en cuántas facturas aparece cada código de producto y
+# cada palabra de la descripción («ZAPATILLA», «RUNNING», «DEPORTIVO»…).
+# Para una factura nueva suma la evidencia de cada producto (código conocido,
+# o si es nuevo, las palabras de su descripción) y da una probabilidad por
+# tienda. Si la mayor no llega al umbral, la factura se marca para revisar.
+
+import math
+
+_PALABRAS_VACIAS = {"DE", "DEL", "LA", "EL", "LOS", "LAS", "CON", "SIN", "PARA", "POR", "UND", "UNI", "UNIDAD",
+                    "PCS", "PZA", "CM", "MM", "ML", "KG", "GR", "LT", "NRO", "TALLE", "TALLA", "COLOR"}
+_TOPE_ITEM = 1.25      # evidencia máxima que aporta un solo ítem (evita exceso de confianza)
+_PESO_PALABRAS = 0.6   # las palabras pesan menos que el código exacto
+
+
+def _palabras(descripcion) -> set[str]:
+    return {w for w in re.findall(r"[A-Z]{3,}", _norm(descripcion)) if w not in _PALABRAS_VACIAS}
+
+
+@dataclass
+class Modelo:
+    tiendas: list[str]
+    facturas: dict[str, int] = field(default_factory=dict)                    # tienda -> nº facturas
+    por_codigo: dict[str, dict[str, int]] = field(default_factory=dict)       # código -> tienda -> nº facturas
+    por_palabra: dict[str, dict[str, int]] = field(default_factory=dict)      # palabra -> tienda -> nº facturas
+    nombres: dict[str, str] = field(default_factory=dict)                     # código -> descripción
+
+    # ---------------------------------------------------------- persistir
+    def a_json(self) -> str:
+        return json.dumps(asdict(self), ensure_ascii=False)
+
+    @classmethod
+    def desde_json(cls, texto: str) -> "Modelo":
+        return cls(**json.loads(texto))
+
+    def guardar(self, ruta: Path | None = None):
+        ruta = ruta or ruta_modelo()
+        ruta.parent.mkdir(parents=True, exist_ok=True)
+        ruta.write_text(self.a_json(), "utf-8")
+
+    @classmethod
+    def cargar(cls, ruta: Path | None = None) -> "Modelo | None":
+        try:
+            return cls.desde_json((ruta or ruta_modelo()).read_text("utf-8"))
+        except (OSError, ValueError, TypeError):
+            return None
+
+    # ---------------------------------------------------------- aprender
+    def agregar(self, items: list[dict], t: str):
+        """Suma una factura (lista de ítems) de la tienda t."""
+        if t not in self.tiendas:
+            self.tiendas.append(t)
+        self.facturas[t] = self.facturas.get(t, 0) + 1
+        codigos, palabras = set(), set()
+        for it in items:
+            c = _clave_codigo(it.get("codigo"))
+            if c:
+                codigos.add(c)
+                if it.get("descripcion"):
+                    self.nombres.setdefault(c, str(it.get("descripcion"))[:80])
+            palabras |= _palabras(it.get("descripcion"))
+        for c in codigos:
+            d = self.por_codigo.setdefault(c, {})
+            d[t] = d.get(t, 0) + 1
+        for w in palabras:
+            d = self.por_palabra.setdefault(w, {})
+            d[t] = d.get(t, 0) + 1
+
+    # ---------------------------------------------------------- predecir
+    def _evidencia(self, cuentas: dict[str, int]) -> dict[str, float]:
+        """Log-probabilidad centrada por tienda para un código o palabra (suavizado de Laplace)."""
+        k = len(self.tiendas)
+        # normaliza por el tamaño de cada tienda para que la tienda con más ventas no gane siempre
+        tasas = {t: (cuentas.get(t, 0) + 0.5) / (self.facturas.get(t, 0) + 1) for t in self.tiendas}
+        total = sum(tasas.values())
+        logs = {t: math.log(tasas[t] / total) for t in self.tiendas}
+        media = sum(logs.values()) / k
+        return {t: logs[t] - media for t in self.tiendas}
+
+    def predecir(self, items: list[dict]) -> tuple[dict[str, float], str]:
+        k = len(self.tiendas)
+        n_fact = sum(self.facturas.values())
+        puntaje = {t: math.log((self.facturas.get(t, 0) + 1) / (n_fact + k)) for t in self.tiendas}
+        votos = {t: 0 for t in self.tiendas}
+        conocidos = por_palabras = nuevos = 0
+        for it in items:
+            c = _clave_codigo(it.get("codigo"))
+            ev = None
+            if c and c in self.por_codigo:
+                ev = self._evidencia(self.por_codigo[c])
+                conocidos += 1
+            else:
+                ws = [w for w in _palabras(it.get("descripcion"))
+                      if w in self.por_palabra and sum(self.por_palabra[w].values()) >= 2]
+                if ws:
+                    evs = [self._evidencia(self.por_palabra[w]) for w in ws]
+                    ev = {t: _PESO_PALABRAS * sum(e[t] for e in evs) / len(evs) for t in self.tiendas}
+                    por_palabras += 1
+                else:
+                    nuevos += 1
+            if ev:
+                for t in self.tiendas:
+                    puntaje[t] += max(-_TOPE_ITEM, min(_TOPE_ITEM, ev[t]))
+                mejor = max(ev, key=ev.get)
+                if ev[mejor] > 0.05:
+                    votos[mejor] += 1
+        m = max(puntaje.values())
+        exps = {t: math.exp(puntaje[t] - m) for t in self.tiendas}
+        z = sum(exps.values())
+        probs = {t: exps[t] / z for t in self.tiendas}
+
+        partes = []
+        for t in sorted(votos, key=lambda x: -votos[x]):
+            if votos[t]:
+                partes.append(f"{votos[t]} ítem(s) típicos de {t}")
+        if por_palabras:
+            partes.append(f"{por_palabras} reconocido(s) por la descripción")
+        if nuevos:
+            partes.append(f"{nuevos} producto(s) nunca vistos")
+        if not conocidos and not por_palabras:
+            partes = ["Ningún producto conocido: decide la proporción de ventas de cada tienda"]
+        return probs, "; ".join(partes)
+
+    def resumen(self) -> dict:
+        exclusivos = {t: 0 for t in self.tiendas}
+        compartidos = 0
+        for d in self.por_codigo.values():
+            con = [t for t, n in d.items() if n]
+            if len(con) == 1:
+                exclusivos[con[0]] = exclusivos.get(con[0], 0) + 1
+            else:
+                compartidos += 1
+        return {"facturas": dict(self.facturas), "productos": len(self.por_codigo),
+                "exclusivos": exclusivos, "compartidos": compartidos}
+
+
+def leer_entrenamiento(ruta: str) -> list[list[dict]]:
+    """Facturas (listas de ítems) de un archivo de entrenamiento.
+
+    Acepta el Excel del proceso automático (hoja «Detalle»: una factura por
+    CDC) o cualquier tabla de ventas con una columna de código (cada fila se
+    toma como una venta, p. ej. un reporte de ventas por tienda de Sisplan).
+    """
+    p = Path(ruta)
+    if p.suffix.lower() in (".xlsx", ".xlsm"):
+        from openpyxl import load_workbook
+
+        wb = load_workbook(p, read_only=True)
+        tiene_detalle = "Detalle" in wb.sheetnames
+        wb.close()
+        if tiene_detalle:
+            return [f.items for f in leer_reporte(ruta) if f.items and f.es_factura]
+    cab, filas = _leer_tabla(ruta)
+    up = [c.upper() for c in cab]
+    ic = next((i for i, c in enumerate(up) if "COD" in c), None)
+    idesc = next((i for i, c in enumerate(up) if "DESC" in c or "PRODUCTO" in c or "ARTIC" in c), None)
+    if ic is None and idesc is None:
+        raise ValueError(f"{p.name}: no encontré una columna de código ni de descripción de producto.")
+    ventas = []
+    for f in filas:
+        cod = f[ic] if ic is not None and ic < len(f) else ""
+        desc = f[idesc] if idesc is not None and idesc < len(f) else ""
+        if str(cod or "").strip() or str(desc or "").strip():
+            ventas.append([{"codigo": cod, "descripcion": desc}])
+    return ventas
+
+
+def entrenar(archivos: dict[str, list[str]], tiendas: list[str]) -> Modelo:
+    """Entrena con {tienda: [archivos]} de facturas de las que se sabe la tienda."""
+    modelo = Modelo(tiendas=list(tiendas))
+    for t, rutas in archivos.items():
+        for ruta in rutas:
+            for items in leer_entrenamiento(ruta):
+                modelo.agregar(items, t)
+    faltan = [t for t in tiendas if not modelo.facturas.get(t)]
+    if faltan:
+        raise ValueError("Faltan facturas de entrenamiento de: " + ", ".join(faltan))
+    return modelo
+
+
+def autoevaluar(archivos: dict[str, list[str]], tiendas: list[str], umbral: float) -> dict:
+    """Entrena con 4 de cada 5 facturas y prueba con la quinta (cuánto acierta)."""
+    datos = [(items, t) for t, rutas in archivos.items() for r in rutas for items in leer_entrenamiento(r)]
+    modelo = Modelo(tiendas=list(tiendas))
+    prueba = []
+    for i, (items, t) in enumerate(datos):
+        (prueba.append((items, t)) if i % 5 == 4 else modelo.agregar(items, t))
+    if not prueba or len(modelo.facturas) < 2:
+        return {"probadas": 0}
+    aciertos = seguras = aciertos_seguros = 0
+    for items, t in prueba:
+        probs, _ = modelo.predecir(items)
+        mejor = max(probs, key=probs.get)
+        ok = mejor == t
+        aciertos += ok
+        if probs[mejor] >= umbral:
+            seguras += 1
+            aciertos_seguros += ok
+    return {"probadas": len(prueba), "aciertos": aciertos, "seguras": seguras, "aciertos_seguros": aciertos_seguros}
+
+
+def clasificar_con_modelo(facturas: list[FacturaT], cfg: ConfigTiendas, modelo: Modelo | None,
+                          productos: dict[str, set[str]] | None = None) -> list[Resultado]:
+    """Reglas → base de productos → modelo aprendido. Marca para revisar si la seguridad es baja."""
+    base = clasificar(facturas, cfg, productos)
+    umbral = cfg.umbral / 100
+    out = []
+    for r in base:
+        if r.tienda != SIN_DETERMINAR:
+            r.seguridad = None if r.motivo.startswith("Regla") else 1.0
+            out.append(r)
+            continue
+        if modelo is None or not r.factura.items:
+            r.revisar = True
+            r.motivo = r.motivo if modelo else "Sin modelo entrenado"
+            if not r.factura.items:
+                r.motivo = "La factura no tiene productos"
+            out.append(r)
+            continue
+        probs, motivo = modelo.predecir(r.factura.items)
+        mejor = max(probs, key=probs.get)
+        r.probabilidades, r.sugerida, r.seguridad = probs, mejor, probs[mejor]
+        if probs[mejor] >= umbral:
+            r.tienda, r.motivo = mejor, f"Aprendido ({probs[mejor]:.0%}): {motivo}"
+        else:
+            r.tienda, r.revisar = SIN_DETERMINAR, True
+            r.motivo = f"Dudosa ({probs[mejor]:.0%} {mejor}): {motivo}"
+        out.append(r)
+    return out
+
+
+def aplicar_decisiones(resultados: list[Resultado], decisiones: dict[str, str],
+                       modelo: Modelo | None = None) -> int:
+    """Aplica lo que la persona decidió a mano ({cdc: tienda}); opcionalmente lo aprende."""
+    n = 0
+    for r in resultados:
+        t = decisiones.get(r.factura.cdc)
+        if t and t != SIN_DETERMINAR:
+            sug = f" (el robot sugería {r.sugerida} {r.seguridad:.0%})" if r.sugerida and r.seguridad else ""
+            r.tienda, r.motivo, r.revisar = t, f"Decidido a mano{sug}", False
+            n += 1
+            if modelo is not None and r.factura.items:
+                modelo.agregar(r.factura.items, t)
+    return n

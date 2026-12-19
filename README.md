@@ -30,7 +30,17 @@ No necesita certificado. Con **Selenium** maneja el **Edge o Chrome** instalado 
 Si el CAPTCHA no se resuelve en el tiempo configurado (por defecto 180 s), esa factura queda con error y sigue con la próxima. Si cierras el navegador, el proceso se detiene y guarda lo hecho.
 La primera vez, Selenium descarga el driver del navegador, así que necesita internet.
 
-### En las dos ventanas
+### Comprobador de tienda (NY Store / New York Performance)
+Separa por tienda las facturas de un período (por ejemplo las recuperadas después del hackeo), aunque todas se hayan emitido desde la misma caja, para hacer la salida de inventario de cada tienda.
+1. **Aprender con este mes:** genera con el proceso automático un Excel con las facturas de este mes de cada tienda. También sirve un reporte de ventas por tienda con la columna de código. Agrégalos a cada tienda y toca *Aprender*. El robot aprende qué productos vende cada tienda y, para productos nuevos, qué tipo de artículo por las palabras de la descripción (por ejemplo «DEPORTIVO» o «RUNNING» en Performance). Además muestra cuánto acierta en una prueba con facturas que no usó para aprender.
+2. **Separar por tienda:** elige el Excel del período a separar. Cada factura recibe una tienda y un **% de seguridad**.
+3. **Revisión manual:** al final se abre una ventana con las facturas en las que el robot no llegó a la seguridad mínima (80 % por defecto). Ahí eliges la tienda de cada una y, si quieres, el robot aprende también de tus decisiones.
+4. **Resultado:** un Excel con las hojas *Resumen*, *Salida NY Store* y *Salida New York Performance* (cantidad por producto, para el RPA de salida de inventario), *Facturas* (tienda, seguridad y motivo de cada una), *Detalle* y *Revisar a mano*.
+
+Las notas de crédito y otros documentos que no son facturas no se cuentan como salida. Como opciones, hay **reglas** («campo + condición → tienda», que mandan sobre lo aprendido) y una **base de productos** con una columna de tienda.
+El aprendizaje y la configuración se guardan en `%APPDATA%\ConsultaEkuatia`.
+
+### En las dos ventanas de consulta
 - **CSV con CDC.** Si no lo eliges, *Iniciar* te lo pide. Busca cualquier número de 44 dígitos, así que funciona con el CSV de Marangatu tal cual.
 - **Rango opcional** para probar con pocas, por ejemplo de la fila 1 a la 3.
 - Un error en una factura no detiene el proceso: queda marcado en la columna *Estado*. El Excel se guarda cada 50 facturas.
