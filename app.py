@@ -762,7 +762,7 @@ class VentanaTiendas(QMainWindow):
                                f"{d['asignadas_mal']} eran de otra tienda ({mal:.0%}).")
                     if mal > 0.1 and t not in flojas:
                         flojas.append(t)
-                elif pct < 0.8:
+                elif pct < 0.8 and t not in flojas:
                     flojas.append(t)
             if flojas:
                 prueba += ("\n\n⚠ Todavía se equivoca con " + ", ".join(flojas) + ". Agrega más facturas de este "
@@ -1025,20 +1025,25 @@ class VentanaTiendas(QMainWindow):
         try:
             if cambiar_hoja:
                 self.prod_hoja.blockSignals(True)
-                self.prod_hoja.clear()
-                nombres = tienda.hojas(ruta)
-                self.prod_hoja.addItems(nombres)
-                self.prod_hoja.setEnabled(len(nombres) > 1)
-                if hoja and hoja in nombres:
-                    self.prod_hoja.setCurrentText(hoja)
-                elif nombres:
-                    # la primera hoja con encabezados reconocibles (la que leería sin elegir)
-                    cols0 = tienda.columnas_productos(ruta)
-                    for h in nombres:
-                        if tienda.columnas_productos(ruta, h) == cols0:
-                            self.prod_hoja.setCurrentText(h)
-                            break
-                self.prod_hoja.blockSignals(False)
+                try:
+                    self.prod_hoja.clear()
+                    nombres = tienda.hojas(ruta)
+                    self.prod_hoja.addItems(nombres)
+                    self.prod_hoja.setEnabled(len(nombres) > 1)
+                    if hoja and hoja in nombres:
+                        self.prod_hoja.setCurrentText(hoja)
+                    elif nombres:
+                        # la primera hoja con encabezados reconocibles (la que leería sin elegir)
+                        cols0 = tienda.columnas_productos(ruta)
+                        for h in nombres:
+                            try:
+                                if tienda.columnas_productos(ruta, h) == cols0:
+                                    self.prod_hoja.setCurrentText(h)
+                                    break
+                            except ValueError:
+                                continue  # hoja vacía o portada
+                finally:
+                    self.prod_hoja.blockSignals(False)
             cols = tienda.columnas_productos(ruta, self.prod_hoja.currentText())
         except Exception as e:  # noqa: BLE001
             QMessageBox.warning(self, NOMBRE, f"No se pudo leer la base de productos:\n{e}")

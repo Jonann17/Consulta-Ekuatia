@@ -341,6 +341,40 @@ def test_notas_de_credito_no_se_preguntan_ni_se_aprenden():
     assert tienda.resumen([r], [NY, PF])[tienda.NO_FACTURA] == 1
 
 
+def test_notas_de_credito_sin_hoja_de_salida_falsa():
+    from openpyxl import load_workbook
+    d = tempfile.mkdtemp()
+    f1 = FacturaT(cdc="1" * 44, numero="001-001-1", items=[it("A", "ZAPATILLA", 2)])
+    nc = FacturaT(cdc="2" * 44, numero="001-001-2", campos={"Tipo Documento": "Nota de crédito electrónica"},
+                  items=[it("A", "ZAPATILLA", 1)])
+    cfg = ConfigTiendas(tiendas=[NY, PF], reglas=[tienda.Regla("Nro. Factura", "empieza con", "001", PF)])
+    res = tienda.clasificar_con_modelo([f1, nc], cfg, None)
+    assert [r.tienda for r in res] == [PF, tienda.NO_FACTURA], [r.tienda for r in res]
+    p = os.path.join(d, "s.xlsx")
+    tienda.escribir_salida(res, p, [NY, PF])
+    wb = load_workbook(p)
+    assert [h for h in wb.sheetnames if h.startswith("Salida")] == [f"Salida {NY}", f"Salida {PF}"], wb.sheetnames
+    filas = {r[0]: r for r in wb["Resumen"].iter_rows(min_row=2, values_only=True)}
+    assert filas[PF][1] == 1 and filas[PF][3] == 2 and filas[tienda.NO_FACTURA][4] == 1, filas
+    assert tienda.resumen(res, [NY, PF])[PF] == 1
+
+
+def test_no_se_pierden_ventas_reales():
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "v.xlsx")
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["Fecha", "Cód. Barras", "Descripción", "Cantidad"])
+    ws.append(["01/12", 7790000000011, "ZAPATILLA RUNNING", 1])
+    ws.append(["01/12", None, "MEDIAS DEPORTIVAS", 1])
+    ws.append(["01/12", 0, "ARTICULO CODIGO 0", 1])
+    ws.append(["01/12", 7790000000028, "TOTAL GYM BANDA ELASTICA", 1])
+    ws.append([None, None, "Total general", 4])
+    wb.save(p)
+    descs = [v[0]["descripcion"] for v in tienda.leer_entrenamiento(p)]
+    assert descs == ["ZAPATILLA RUNNING", "MEDIAS DEPORTIVAS", "ARTICULO CODIGO 0", "TOTAL GYM BANDA ELASTICA"], descs
+
+
 if __name__ == "__main__":
     for nombre, fn in list(globals().items()):
         if nombre.startswith("test_"):

@@ -639,12 +639,14 @@ def escribir_salida(resultados: list[Resultado], ruta: str, tiendas: list[str]):
         ws.freeze_panes = "A2"
         return ws
 
-    orden = list(dict.fromkeys(tiendas + [r.tienda for r in resultados if r.tienda != SIN_DETERMINAR]))
+    orden = list(dict.fromkeys(tiendas + [r.tienda for r in resultados
+                                          if r.tienda not in (SIN_DETERMINAR, NO_FACTURA)]))
 
     # Resumen
     res = hoja("Resumen", ["Tienda", "Facturas", "Ítems", "Unidades a dar de salida",
                            "Otros documentos (no salida)"], [24, 12, 10, 24, 28], primera=True)
-    for t in orden + [SIN_DETERMINAR]:
+    extras = [SIN_DETERMINAR] + ([NO_FACTURA] if any(r.tienda == NO_FACTURA for r in resultados) else [])
+    for t in orden + extras:
         rs = [r for r in resultados if r.tienda == t]
         fact = [r for r in rs if r.factura.es_factura]
         unidades = sum(_num(it.get("cantidad")) or 0 for r in fact for it in r.factura.items)
@@ -1069,11 +1071,10 @@ def leer_entrenamiento(ruta: str, info: dict | None = None) -> list[list[dict]]:
     for f in filas:
         cod = f[ic] if ic is not None and ic < len(f) else ""
         desc = f[idesc] if idesc is not None and idesc < len(f) else ""
-        if ic is not None and not str(cod or "").strip():
-            continue  # sin código en una tabla con códigos: totales, subtítulos («Total familia…»)
-        if re.match(r"\s*(SUB)?TOTAL", _norm(desc)):
-            continue
-        if str(cod or "").strip() or str(desc or "").strip():
+        hay_cod = cod is not None and str(cod).strip() != ""
+        if not hay_cod and re.match(r"\s*(SUB)?TOTAL\b", _norm(desc)):
+            continue  # filas de totales («TOTAL GENERAL», «Subtotal familia…») sin código
+        if hay_cod or str(desc or "").strip():
             ventas.append([{"codigo": cod, "descripcion": desc}])
     return ventas
 
@@ -1127,14 +1128,14 @@ def clasificar_con_modelo(facturas: list[FacturaT], cfg: ConfigTiendas, modelo: 
     umbral = cfg.umbral / 100
     out = []
     for r in base:
-        if r.tienda != SIN_DETERMINAR:
-            r.seguridad = None if r.motivo.startswith("Regla") else 1.0
-            out.append(r)
-            continue
         if not r.factura.es_factura:
             # notas de crédito y otros documentos: no son salidas de stock, no se preguntan
-            r.tienda = NO_FACTURA
+            r.tienda, r.revisar = NO_FACTURA, False
             r.motivo = f"{r.factura.campos.get('Tipo Documento') or 'Otro documento'}: no descuenta stock"
+            out.append(r)
+            continue
+        if r.tienda != SIN_DETERMINAR:
+            r.seguridad = None if r.motivo.startswith("Regla") else 1.0
             out.append(r)
             continue
         if modelo is None or not r.factura.items:
