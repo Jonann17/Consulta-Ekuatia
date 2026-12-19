@@ -78,6 +78,21 @@ def test_formatos():
     (d / "par.key").write_bytes(pem_key_enc)
     assert core.cargar_credenciales(str(d / "par.crt"), CLAVE)[1] == cert
 
+    # 6b. Hallazgos de la revisión: .crt en DER + .key; elegir el .key; .key en DER
+    sub = d / "der"
+    sub.mkdir()
+    (sub / "empresa.crt").write_bytes(cert.public_bytes(ser.Encoding.DER))
+    (sub / "empresa.key").write_bytes(pem_key_enc)
+    assert core.cargar_credenciales(str(sub / "empresa.crt"), CLAVE)[1] == cert
+    assert core.cargar_credenciales(str(sub / "empresa.key"), CLAVE)[1] == cert
+    sub2 = d / "derkey"
+    sub2.mkdir()
+    (sub2 / "e.cer").write_bytes(pem_cert)
+    (sub2 / "e.key").write_bytes(key.private_bytes(ser.Encoding.DER, ser.PrivateFormat.PKCS8, enc))
+    assert core.cargar_credenciales(str(sub2 / "e.cer"), CLAVE)[1] == cert
+    assert core.cargar_credenciales(str(sub2 / "e.key"), CLAVE)[1] == cert
+    _falla(sub / "empresa.crt", "mala", "contraseña")
+
     # 7. Clave que no corresponde al certificado
     otra_key, _ = _cert()
     (d / "mezcla.pem").write_bytes(pem_cert + otra_key.private_bytes(

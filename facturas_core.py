@@ -183,48 +183,69 @@ def _claves_de_pem(datos: bytes, clave: bytes | None):
     return claves, certs
 
 
+def _leer_partes(datos: bytes, pw: bytes | None):
+    """Claves y certificados de un archivo en PEM, PKCS#12 o DER.
+
+    Devuelve (claves, certs, error_p12) donde error_p12 indica que parecía
+    un PKCS#12 pero no se pudo abrir (contraseña incorrecta o archivo dañado).
+    """
+    from cryptography import x509
+    from cryptography.hazmat.primitives.serialization import load_der_private_key, pkcs12
+
+    if b"-----BEGIN" in datos:
+        return (*_claves_de_pem(datos, pw), None)
+    error_p12 = None
+    for intento in ([pw] if pw else []) + [None]:
+        try:
+            k, c, extras = pkcs12.load_key_and_certificates(datos, intento)
+            return ([k] if k else []), ([c] if c else []) + list(extras or []), None
+        except ValueError as e:
+            error_p12 = e
+    try:
+        return [], [x509.load_der_x509_certificate(datos)], None
+    except ValueError:
+        pass
+    for intento in ([pw] if pw else []) + [None]:
+        try:
+            return [load_der_private_key(datos, intento)], [], None
+        except (TypeError, ValueError):
+            continue
+    return [], [], error_p12 or ValueError("formato desconocido")
+
+
 def cargar_credenciales(ruta_cert: str, clave: str = ""):
     """Lee el certificado y su clave privada en cualquier formato habitual.
 
     Acepta .p12/.pfx (aunque tenga otra extensión, p. ej. .crt), PEM con
-    la clave dentro (cifrada o no) o PEM + un .key con el mismo nombre en
-    la misma carpeta. Devuelve (clave_privada, certificado, intermedios).
+    la clave dentro (cifrada o no) o certificado y clave en dos archivos
+    con el mismo nombre en la misma carpeta (.crt/.cer/.pem + .key, en PEM
+    o DER), eligiendo cualquiera de los dos. Devuelve
+    (clave_privada, certificado, intermedios).
     """
-    from cryptography import x509
-    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, pkcs12
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
     ruta = Path(ruta_cert)
-    datos = ruta.read_bytes()
     pw = clave.encode() if clave else None
-    claves, certs = [], []
+    claves, certs, error = _leer_partes(ruta.read_bytes(), pw)
+    if error is not None and not claves and not certs:
+        raise ErrorCertificado(
+            "No se pudo abrir el certificado: la contraseña es incorrecta o el archivo no es un "
+            "certificado válido (.p12/.pfx/.crt/.pem).") from error
 
-    if b"-----BEGIN" in datos:
-        claves, certs = _claves_de_pem(datos, pw)
-        if not claves:
-            for ext in (".key", ".pem"):
-                extra = ruta.with_suffix(ext)
-                if extra != ruta and extra.is_file():
-                    k, c = _claves_de_pem(extra.read_bytes(), pw)
-                    claves += k
-                    certs += c
-    else:
-        p12_error = None
-        for intento in ([pw] if pw else []) + [None]:
-            try:
-                k, c, extras = pkcs12.load_key_and_certificates(datos, intento)
-                claves = [k] if k else []
-                certs = ([c] if c else []) + list(extras or [])
-                p12_error = None
-                break
-            except ValueError as e:
-                p12_error = e
-        if p12_error is not None:
-            try:
-                certs = [x509.load_der_x509_certificate(datos)]
-            except ValueError:
-                raise ErrorCertificado(
-                    "No se pudo abrir el certificado: la contraseña es incorrecta o el archivo no es un "
-                    "certificado válido (.p12/.pfx/.crt/.pem).") from p12_error
+    # Buscar la mitad que falte en archivos hermanos con el mismo nombre.
+    hermanos = []
+    if not claves:
+        hermanos += [".key", ".pem"]
+    if not certs:
+        hermanos += [".crt", ".cer", ".pem"]
+    vistos = {ruta.resolve()}
+    for ext in dict.fromkeys(hermanos):
+        for extra in (ruta.with_suffix(ext), ruta.with_suffix(ext.upper())):
+            if extra.is_file() and extra.resolve() not in vistos:
+                vistos.add(extra.resolve())
+                k, c, _ = _leer_partes(extra.read_bytes(), pw)
+                claves += [x for x in k if not claves]
+                certs += c
 
     if not certs:
         raise ErrorCertificado("El archivo no contiene ningún certificado.")
