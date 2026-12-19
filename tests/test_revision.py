@@ -53,10 +53,59 @@ def test_sin_productos_conocidos_siempre_se_revisa():
 
 
 def test_producto_exclusivo_de_la_tienda_chica_gana():
+    # un producto que solo vende la tienda chica nunca se asigna solo a la grande
     for n_ny, n_pf in ((500, 20), (2000, 50), (3000, 30)):
         m = modelo_desbalanceado(n_ny, n_pf, raros_ny=0)
         r = clasif(m, [it("P0")])
-        assert r.sugerida == PF, (n_ny, n_pf, r.probabilidades)
+        assert r.sugerida == PF and (r.revisar or r.tienda == PF), (n_ny, n_pf, r.probabilidades, r.motivo)
+        r = clasif(m, [it("P0"), it("P1")])
+        assert r.tienda == PF and not r.revisar, (n_ny, n_pf, r.probabilidades)
+
+
+def test_productos_que_apuntan_a_la_tienda_chica_no_se_asignan_a_la_grande():
+    # 2000 vs 50: X apareció 3 veces en NY y 1 en Performance (en proporción, más de Performance)
+    m = Modelo(tiendas=[NY, PF])
+    for i in range(2000):
+        m.agregar([it(f"N{i % 300}")] + ([it("X")] if i < 3 else []), NY)
+    for i in range(50):
+        m.agregar([it(f"P{i % 10}")] + ([it("X")] if i < 1 else []), PF)
+    r = clasif(m, [it("X")])
+    assert r.revisar, (r.probabilidades, r.motivo)
+    # palabra compartida (REMERA) en un producto nuevo: no se asigna sola a la tienda chica
+    m = Modelo(tiendas=[NY, PF])
+    for i in range(2000):
+        m.agregar([it(f"N{i % 300}", "REMERA ALGODON" if i < 5 else "PANTALON")], NY)
+    for i in range(50):
+        m.agregar([it(f"P{i % 10}", "REMERA DRYFIT" if i < 2 else "ZAPATILLA")], PF)
+    r = clasif(m, [it("NUEVO1", "REMERA NUEVA MODELO"), it("NUEVO2", "REMERA AZUL")])
+    assert r.tienda != PF, (r.probabilidades, r.motivo)
+
+
+def test_simulacion_pocos_errores_al_asignar_solo():
+    import random
+    rng = random.Random(7)
+    pesos_g = [1 / (i + 1) ** 1.1 for i in range(3000)]
+    pesos_p = [1 / (i + 1) ** 1.1 for i in range(500)]
+
+    def factura(tienda_):
+        out = []
+        for _ in range(rng.choice([1, 1, 1, 2, 2, 3, 4])):
+            general = rng.random() < (0.95 if tienda_ == NY else 0.3)
+            out.append(it(f"G{rng.choices(range(3000), pesos_g)[0]}" if general
+                          else f"P{rng.choices(range(500), pesos_p)[0]}"))
+        return out
+    m = Modelo(tiendas=[NY, PF])
+    for _ in range(2000):
+        m.agregar(factura(NY), NY)
+    for _ in range(50):
+        m.agregar(factura(PF), PF)
+    mal = asignadas = 0
+    for t, n in ((NY, 1000), (PF, 25)):
+        for _ in range(n):
+            mejor, auto, _ = m.decidir(factura(t), 0.8)
+            asignadas += auto
+            mal += auto and mejor != t
+    assert asignadas > 700 and mal / asignadas < 0.03, (asignadas, mal)
 
 
 def test_autoevaluar_por_tienda():
@@ -89,7 +138,20 @@ def test_decisiones_no_se_aprenden_dos_veces():
     m2 = Modelo.desde_json(m.a_json())
     tienda.aplicar_decisiones([r], {r.factura.cdc: PF}, m2)
     assert m2.facturas == {NY: 1, PF: 2}
-    assert Modelo.desde_json('{"tiendas": ["a", "b"]}').aprendidas == []  # modelos guardados antes
+    assert Modelo.desde_json('{"tiendas": ["a", "b"]}').aprendidas == {}
+    viejo = Modelo.desde_json('{"tiendas": ["a", "b"], "facturas": {"a": 1}, "aprendidas": ["C1"]}')
+    assert viejo.aprendidas == {"C1": ""}  # formato anterior: no se vuelve a aprender
+
+
+def test_corregir_una_decision_mueve_lo_aprendido():
+    m = Modelo(tiendas=[NY, PF])
+    m.agregar([it("A")], NY)
+    m.agregar([it("B")], PF)
+    r = clasif(m, [it("X1", "GORRA")])
+    tienda.aplicar_decisiones([r], {r.factura.cdc: NY}, m)
+    tienda.aplicar_decisiones([r], {r.factura.cdc: PF}, m)
+    assert m.por_codigo["X1"] == {PF: 1} and m.facturas == {NY: 1, PF: 2}, (m.por_codigo, m.facturas)
+    assert m.aprendidas == {r.factura.cdc: PF}
 
 
 def test_renombrar_modelo():
@@ -118,6 +180,12 @@ def test_columnas_de_producto():
         (["Fecha", "Cod. Cliente", "Cliente", "Cod. Articulo", "Articulo"],
          ["01/12", "555", "JUAN", "00123", "ZAPATILLA RUNNING"]),
         (["Nro. Factura", "SKU", "Nombre", "Precio"], ["001-001-1", "00123", "ZAPATILLA RUNNING", "100"]),
+        (["ID", "Fecha", "Código", "Descripción", "Cantidad"], ["1", "01/12", "00123", "ZAPATILLA RUNNING", "1"]),
+        (["Cod. Familia", "Cod. Marca", "Codigo Interno", "Desc. Familia", "Descripcion"],
+         ["10", "20", "00123", "CALZADO", "ZAPATILLA RUNNING"]),
+        (["Cod. Vend.", "Cód.", "Producto", "Cant.", "Precio", "Desc.", "Total"],
+         ["7", "00123", "ZAPATILLA RUNNING", "1", "100", "0,00", "100"]),
+        (["Cod. Barra", "Cod. Articulo", "Desc %", "Articulo"], ["7790001", "00123", "10", "ZAPATILLA RUNNING"]),
     ]
     for cab, fila in casos:
         info = {}
@@ -139,6 +207,44 @@ def test_titulo_arriba_del_encabezado():
     assert tienda.leer_entrenamiento(p) == [[{"codigo": "00123", "descripcion": "ZAPATILLA RUNNING"}],
                                             [{"codigo": "00124", "descripcion": "MEDIAS"}]]
     assert tienda.columnas_productos(p) == ["Codigo", "Descripcion", "Cantidad", "Total"]
+
+
+def test_filtros_arriba_del_encabezado():
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "v.xlsx")
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["VENTAS POR ARTICULO"])
+    ws.append(["Desde:", "01/11/2026", "Hasta:", "30/11/2026", "Artículo: Todos"])
+    ws.append([])
+    ws.append(["Código", "Descripción", "Cant.", "Precio", "Total"])
+    ws.append(["00123", "ZAPATILLA RUNNING", 1, 500000, 500000])
+    wb.save(p)
+    assert tienda.leer_entrenamiento(p) == [[{"codigo": "00123", "descripcion": "ZAPATILLA RUNNING"}]]
+    # base de productos de 2 columnas con un título de 2 celdas arriba
+    p2 = os.path.join(d, "base.xlsx")
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["BASE PRODUCTOS", "NY STORE"])
+    ws.append(["Codigo", "Tienda"])
+    ws.append(["00123", "PERFORMANCE"])
+    wb.save(p2)
+    assert tienda.columnas_productos(p2) == ["Codigo", "Tienda"]
+
+
+def test_hoja_de_productos_que_no_es_la_primera():
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "v.xlsx")
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Resumen"
+    ws.append(["Sucursal", "Total ventas"])
+    ws.append(["Central", 1000])
+    ws = wb.create_sheet("Detalle")
+    ws.append(["Código", "Descripción", "Cantidad"])
+    ws.append(["00123", "ZAPATILLA RUNNING", 1])
+    wb.save(p)
+    assert tienda.leer_entrenamiento(p) == [[{"codigo": "00123", "descripcion": "ZAPATILLA RUNNING"}]]
 
 
 def test_hoja_detalle_que_no_es_del_proceso():

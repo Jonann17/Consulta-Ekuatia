@@ -750,13 +750,18 @@ class VentanaTiendas(QMainWindow):
                     prueba += f"\n• {t}: muy pocas facturas para probar."
                     continue
                 pct = d["aciertos"] / d["probadas"]
-                prueba += (f"\n• {t}: acerté {d['aciertos']} de {d['probadas']} ({pct:.0%}); de las que estaba "
-                           f"seguro ({d['seguras']}), acerté {d['aciertos_seguros']}.")
-                if pct < 0.8:
+                prueba += f"\n• {t}: acerté {d['aciertos']} de {d['probadas']} ({pct:.0%})."
+                if d.get("asignadas"):
+                    mal = d["asignadas_mal"] / d["asignadas"]
+                    prueba += (f" Asigné solo (sin preguntarte) {d['asignadas']} a {t}: "
+                               f"{d['asignadas_mal']} eran de otra tienda ({mal:.0%}).")
+                    if mal > 0.1:
+                        flojas.append(t)
+                elif pct < 0.8:
                     flojas.append(t)
             if flojas:
-                prueba += ("\n\n⚠ Todavía reconoce mal " + ", ".join(flojas) + ". Agrega más facturas de esa "
-                           "tienda; mientras tanto, revisa con cuidado las que te muestre como dudosas.")
+                prueba += ("\n\n⚠ Todavía se equivoca con " + ", ".join(flojas) + ". Agrega más facturas de este "
+                           "mes de cada tienda, o sube la «Seguridad mínima» para que te pregunte más.")
         if info_cols:
             prueba += "\n\nColumnas que usé:\n" + "\n".join(info_cols)
         self._mostrar_modelo()
@@ -907,10 +912,15 @@ class VentanaTiendas(QMainWindow):
         antes, ts = self._tiendas_antes, self._lista_tiendas()
         if ts == antes:
             return
-        # Misma cantidad de tiendas: es un cambio de nombre (la Tienda 1 sigue siendo la Tienda 1).
-        # Se renombra en todas partes, también en lo aprendido. Si cambia la cantidad, las filas
-        # que apuntaban a una tienda que ya no existe quedan en «elige la tienda».
-        cambios = {a: n for a, n in zip(antes, ts) if a != n} if len(antes) == len(ts) else {}
+        if self.ocupada():
+            self.tiendas.setText(", ".join(antes))  # no se cambian nombres en medio de una separación
+            return
+        # Un nombre que desapareció y uno nuevo que apareció es un cambio de nombre: se renombra en
+        # todas partes, también en lo aprendido. Solo cambiar el orden no mueve nada. Si no se puede
+        # saber a qué nombre nuevo corresponde, esas filas quedan en «elige la tienda».
+        quitados = [a for a in antes if a not in ts]
+        nuevos = [n for n in ts if n not in antes]
+        cambios = dict(zip(quitados, nuevos)) if len(quitados) == len(nuevos) else {}
         for tabla, col, extra in ((self.t_entrena, 0, []), (self.t_reglas, 3, []), (self.t_mapa, 1, [tienda.IGNORAR])):
             for r in range(tabla.rowCount()):
                 actual = tabla.cellWidget(r, col).currentText()
@@ -1091,6 +1101,7 @@ class VentanaTiendas(QMainWindow):
         self.estado.setText("Separando por tienda…")
         facturas, modelo = self.facturas, self.modelo
         self.cancelar.clear()
+        self.tiendas.setEnabled(False)  # los nombres no cambian hasta que termine
         self.corrida += 1
         n = self.corrida
 
@@ -1114,6 +1125,7 @@ class VentanaTiendas(QMainWindow):
             dlg = DialogoRevision(self, dudosas, self.cfg.tiendas, self.decisiones_previas)
             if dlg.exec() != QDialog.DialogCode.Accepted or n != self.corrida:
                 self.b_comprobar.setEnabled(True)
+                self.tiendas.setEnabled(True)
                 self.estado.setText("Cancelado: no se generó el Excel.")
                 return
             decisiones = dlg.decisiones()
@@ -1139,15 +1151,16 @@ class VentanaTiendas(QMainWindow):
             return
         # Se aprende recién cuando el Excel quedó guardado (cada CDC una sola vez).
         if decisiones and self.c_aprender.isChecked() and self.modelo is not None:
-            antes = len(self.modelo.aprendidas)
+            antes = dict(self.modelo.aprendidas)
             tienda.aplicar_decisiones(resultados, decisiones, self.modelo)
-            if len(self.modelo.aprendidas) != antes:
+            if self.modelo.aprendidas != antes:
                 try:
                     self.modelo.guardar()
                 except OSError:
                     pass
                 self._mostrar_modelo()
         self.b_comprobar.setEnabled(True)
+        self.tiendas.setEnabled(True)
         self.b_abrir.setEnabled(os.path.isfile(self.salida.text()))
         partes = " · ".join(f"{t}: {n}" for t, n in cuenta.items())
         self.estado.setText(f"Terminado. {partes}")
@@ -1163,6 +1176,7 @@ class VentanaTiendas(QMainWindow):
         if n != self.corrida:
             return
         self.b_comprobar.setEnabled(True)
+        self.tiendas.setEnabled(True)
         self.estado.setText("Error.")
         extra = ""
         if self.decisiones_previas:
@@ -1179,12 +1193,13 @@ class VentanaTiendas(QMainWindow):
         if self.ocupada():
             if not self.cancelar.is_set():
                 r = QMessageBox.question(self, NOMBRE, "Todavía está separando por tienda. ¿Cerrar igual? "
-                                                       "No se va a generar el Excel.")
+                                                       "Lo que todavía no terminó se descarta.")
                 if r != QMessageBox.StandardButton.Yes:
                     ev.ignore()
                     return
             self.corrida += 1  # lo que termine después se descarta
             self.b_comprobar.setEnabled(True)
+            self.tiendas.setEnabled(True)
         try:
             tienda.guardar_config(self._config_actual())
         except OSError:
