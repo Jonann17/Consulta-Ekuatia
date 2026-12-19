@@ -1,3 +1,61 @@
 # Consulta e-Kuatia
 
-Buscador de facturas electrónicas (SIFEN / e-Kuatia) con reporte en Excel.
+App de Windows que toma el CSV de ventas con los **CDC** de las facturas electrónicas, obtiene el XML de cada una y genera un **Excel** con el detalle por ítem: código de producto, descripción, cantidad, precio unitario y total.
+
+## Descargar e instalar
+
+1. Entra a **[Releases](../../releases/latest)** y descarga `ConsultaEkuatia.exe`.
+2. Ábrelo con doble clic. No necesita Python ni instalación.
+   Windows SmartScreen puede avisar "aplicación no reconocida": elige *Más información → Ejecutar de todas formas*. Aparece porque el .exe no está firmado.
+
+### Actualizaciones
+Al abrirse, la app revisa si hay una Release más nueva. Si la hay, muestra las novedades y la instala con un clic: descarga el nuevo .exe, lo reemplaza y se reinicia. También puedes buscar a mano con **Buscar actualizaciones**.
+> La búsqueda usa la API pública de GitHub, así que **el repositorio debe ser público** para que funcione.
+
+## Uso
+
+La ventana principal tiene dos botones. Cada uno abre su propia ventana:
+
+### Proceso automático (SIFEN)
+No necesita intervención. Consulta cada CDC en el web service de SIFEN (`siConsDE`).
+- Necesita el **certificado digital de la empresa** (`.p12`/`.pfx`) y su contraseña. La contraseña solo se usa en memoria y los archivos temporales con la clave se borran al terminar.
+- También puede leer una **carpeta con XML ya descargados**, por ejemplo exportados del sistema de facturación.
+
+### Proceso semiautomático (RPA en e-Kuatia + CAPTCHA)
+No necesita certificado. Con **Selenium** maneja el **Edge o Chrome** instalado en la PC:
+1. Abre la consulta pública de e-Kuatia y escribe el CDC.
+2. **Tú resuelves el CAPTCHA** ("No soy un robot").
+3. La app envía la consulta, lee los ítems de la respuesta de la página y pasa a la siguiente factura.
+
+Si el CAPTCHA no se resuelve en el tiempo configurado (por defecto 180 s), esa factura queda con error y sigue con la próxima. Si cierras el navegador, el proceso se detiene y guarda lo hecho.
+La primera vez, Selenium descarga el driver del navegador, así que necesita internet.
+
+### En las dos ventanas
+- **CSV con CDC.** Si no lo eliges, *Iniciar* te lo pide. Busca cualquier número de 44 dígitos, así que funciona con el CSV de Marangatu tal cual.
+- **Rango opcional** para probar con pocas, por ejemplo de la fila 1 a la 3.
+- Un error en una factura no detiene el proceso: queda marcado en la columna *Estado*. El Excel se guarda cada 50 facturas.
+
+### Columnas del Excel
+CDC · Nro. Factura · Fecha · RUC Cliente · Cliente · Código Producto · Descripción · Cantidad · Unidad · Precio Unitario · Total Ítem · Total Factura · Estado
+
+## Publicar una versión nueva
+
+1. Cambia `__version__` en `version.py` (por ejemplo `1.0.1`).
+2. Fusiona a `main`. GitHub Actions compila el .exe en Windows y crea la Release `v1.0.1` con el .exe adjunto.
+3. Las apps instaladas la detectan la próxima vez que se abran.
+
+Cada pull request también compila el .exe y lo deja en *Actions → Artifacts* para probarlo antes de publicar.
+
+## Desarrollo
+
+```bat
+pip install -r requirements.txt
+python app.py            :: ejecutar desde el código (interfaz PyQt6)
+python tests\test_core.py
+build_windows.bat        :: generar dist\ConsultaEkuatia.exe localmente
+```
+
+## Notas sobre SIFEN
+- Producción: `https://sifen.set.gov.py/de/ws/consultas/consulta.wsdl` · Test: `https://sifen-test.set.gov.py/...`
+- La SET puede no devolver el detalle de facturas donde la empresa del certificado no es emisora ni receptora.
+- El formato de respuesta se basa en la documentación técnica de SIFEN y todavía **no se probó contra el servicio real**.
