@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+.venv/
+*.xlsx
+*.p12
+*.pfx
+*.pem
