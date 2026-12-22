@@ -15,13 +15,13 @@ CAB = '"ID";"CODIGO";"DESC_PRODUTO";"COR";"DESCCOR";"TAM";"QTDE";"BARRA";"BARRA2
 def test_todo():
     d = Path(tempfile.mkdtemp())
     (d / "ny.csv").write_text(CAB +
-        "1;RUN1;CALZADO RUN M;1;NEGRO;8;1;;000101;;12\n"
+        "1;RUN1;CALZADO RUN M;1;NEGRO;8;1;;000101;7800;12\n"
         "2;RUN1;CALZADO RUN M;1;NEGRO;8/5;1;;000102;7801;12\n"
         "3;RUN1;CALZADO RUN M;2;ROJO;8/5;1;;000103;;12\n"
         "4;REM1;REMERA M;1;NEGRO;M;1;;REM1-LARGO;7802;\n"      # BARRA28 cortado: repetido en dos talles
         "5;REM1;REMERA M;1;NEGRO;G;1;;REM1-LARGO;;\n"
-        "6;GOR1;GORRA;1;NEGRO;UNICO;1;;000106;;\n"
-        "7;SOLO;JEAN;1;AZUL;42;1;;000107;;\n", encoding="utf-8-sig")
+        "6;GOR1;GORRA;1;NEGRO;UNICO;1;;000106;0780006;\n"
+        "7;SOLO;JEAN;1;AZUL;42;1;;000107;0780007;\n", encoding="utf-8-sig")
     (d / "perf.csv").write_text(CAB + "9;BOT1;BOTIN;1;AZUL;9;1;;000201;;\n10;GOR1;GORRA;1;NEGRO;UNICO;2;;000106;;\n",
                                 encoding="utf-8-sig")
     cfg = T.ConfigTiendas(usar_productos=True, productos_por_tienda={NY: [str(d / "ny.csv")], PERF: [str(d / "perf.csv")]})
@@ -32,18 +32,18 @@ def test_todo():
     def barra(codigo, desc="", gtin=""):
         v, _, _ = cats[NY].buscar({"codigo": codigo, "descripcion": desc, "gtin": gtin})
         return v and (cats[NY].barra(v) or "sin código")
-    assert barra("RUN1", "CALZADO RUN M 8") == "000101"
-    assert barra("RUN1", "CALZADO RUN M NEGRO 8.5") == barra("RUN1", "Zapa TALLE: 8 1/2 negro") == "000102"
+    assert barra("RUN1", "CALZADO RUN M 8") == "7800"
+    assert barra("RUN1", "CALZADO RUN M NEGRO 8.5") == barra("RUN1", "Zapa TALLE: 8 1/2 negro") == "7801"
     assert barra("RUN1", "CALZADO RUN M 8/5") is None            # dos colores: no se sabe
     assert barra("RUN1", "CALZADO RUN M 9") is None              # talle que ya no está en stock
     assert barra("RUN1", "CALZADO RUN M 8 1/4") is None          # no es el 8
     assert barra("RUN1", "OTRA COSA 8") is None                  # número suelto que puede no ser el talle
     assert barra("REM1", "REMERA M") is None                     # la M es de «masculino»
-    assert barra("REM1", "REMERA M M") == "7802"                 # BARRA28 repetido: usa el otro
+    assert barra("REM1", "REMERA M M") == "7802"                 # BARRA28 repetido no molesta: se carga BARRACLI
     assert barra("REM1", "REMERA M G") == "sin código"
-    assert barra("GOR1", "GORRA") == "000106"
+    assert barra("GOR1", "GORRA") == "0780006"
     assert barra("SOLO", "JEAN") is None                         # un solo talle en stock no alcanza
-    assert barra("000102") == barra("X", gtin="7801") == "000102"
+    assert barra("000102") == barra("X", gtin="7801") == "7801"
     assert barra("NOESTA") is None
 
     items = [("RUN1", "CALZADO RUN M 8", 2), ("RUN1", "CALZADO RUN M", 1), ("SOLO", "JEAN 42", 1), ("REM1", "REMERA M G", 4)]
@@ -54,7 +54,7 @@ def test_todo():
     wb = load_workbook(rutas[NY])
     assert wb.sheetnames == ["Salida", "Código de barras", "Falta talle", "Detalle", "Facturas"]
     con = [r[:2] for r in wb["Código de barras"].iter_rows(min_row=2, values_only=True)]
-    assert sorted(con) == [("000101", 2), ("000107", 1)]         # texto: conserva los ceros
+    assert sorted(con) == [("0780007", 1), ("7800", 2)]         # texto: conserva los ceros
     assert sum(r[2] for r in wb["Falta talle"].iter_rows(min_row=2, values_only=True)) == 5
     assert info == {NY: (3, 5), PERF: (0, 0)}
 

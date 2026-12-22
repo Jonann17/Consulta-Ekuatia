@@ -414,8 +414,10 @@ def valores_columna(ruta: str, columna: str, limite: int = 200, hoja: str = "") 
 
 # --------------------------------------------- stock de Sisplan (códigos de barras)
 # En «Relatório de Estoque de Produto» cada fila es un talle/color de un producto, con hasta
-# tres códigos de barras. Orden = preferencia: BARRA28 es el que casi todas las filas tienen.
-_BARRAS = ("BARRA28", "BARRACLI", "BARRA")
+# tres códigos de barras. Los tres sirven para reconocer el talle; en la pantalla de salida
+# de Sisplan se carga BARRACLI.
+_BARRAS = ("BARRACLI", "BARRA28", "BARRA")
+_BARRA_CARGA = "BARRACLI"
 _SIN_TALLE = ("", "U", "UN", "UNI", "UNICO", "UNICA")
 
 
@@ -440,6 +442,7 @@ class Variante:
     color: str
     talle: str
     barras: dict[str, str] = field(default_factory=dict)  # columna -> código de barras
+    deposito: str = ""
 
     @property
     def clave(self):
@@ -463,12 +466,9 @@ class Catalogo:
             self.por_producto.setdefault(_clave_codigo(v.codigo), []).append(v)
 
     def barra(self, v: Variante) -> str:
-        """El código de barras para cargar: uno que sea solo de ese talle y color (algunos se repiten)."""
-        for c in _BARRAS:
-            b = v.barras.get(c)
-            if b and len(self.duenos[(c, _clave_barra(b))]) == 1:
-                return b
-        return ""
+        """El código de barras para cargar en Sisplan, si es solo de ese talle y color (algunos se repiten)."""
+        b = v.barras.get(_BARRA_CARGA)
+        return b if b and len(self.duenos[(_BARRA_CARGA, _clave_barra(b))]) == 1 else ""
 
     def buscar(self, item: dict) -> tuple[Variante | None, str, list[Variante]]:
         """(talle vendido o None, por qué, talles posibles). Nunca adivina el talle."""
@@ -530,7 +530,7 @@ def leer_catalogo(ruta: str) -> list[Variante]:
         return str(int(x) if isinstance(x, float) and x.is_integer() else x).strip()
 
     return [Variante(v(f, "CODIGO"), v(f, "DESC_PRODUTO"), v(f, "DESCCOR") or v(f, "COR"), v(f, "TAM"),
-                     {c: b for c in barras if (b := v(f, c))}) for f in filas if v(f, "CODIGO")]
+                     {c: b for c in barras if (b := v(f, c))}, v(f, "DEPOSITO")) for f in filas if v(f, "CODIGO")]
 
 
 def cargar_catalogos(cfg: ConfigTiendas) -> dict[str, Catalogo]:
@@ -1057,7 +1057,8 @@ def escribir_por_tienda(resultados: list[Resultado], ruta: str, tiendas: list[st
                     var, motivo, posibles = cat.buscar(it)
                     barra = cat.barra(var) if var else ""
                     if var and not barra:
-                        motivo, posibles = "ese talle no tiene un código de barras propio", [var]
+                        falla = "BARRACLI repetido" if var.barras.get(_BARRA_CARGA) else "sin BARRACLI"
+                        motivo, posibles = f"talle {var.talle} {var.color}: {falla} en Sisplan", [var]
                     if barra:
                         g = con.setdefault(var.clave, {"var": var, "barra": barra, "cant": 0, "nros": {}})
                     else:
@@ -1066,16 +1067,17 @@ def escribir_por_tienda(resultados: list[Resultado], ruta: str, tiendas: list[st
                     g["cant"] += _num(it.get("cantidad")) or 0
                     g["nros"][f.numero] = None
             wb_ = hoja("Código de barras", ["Código de barras", "Cantidad", "Código", "Descripción", "Talle", "Color",
-                                            *_BARRAS, "Nros. de factura"], [20, 10, 20, 46, 9, 14, 18, 18, 18, 50])
+                                            "Depósito", *_BARRAS, "Nros. de factura"],
+                       [20, 10, 20, 46, 9, 14, 10, 18, 18, 18, 50])
             for g in sorted(con.values(), key=lambda g: g["var"].clave):
                 v = g["var"]
-                wb_.append([g["barra"], g["cant"], v.codigo, v.descripcion, v.talle, v.color,
+                wb_.append([g["barra"], g["cant"], v.codigo, v.descripcion, v.talle, v.color, v.deposito,
                             *(v.barras.get(c) for c in _BARRAS), ", ".join(g["nros"])[:32000]])
             if falta:
                 wt = hoja("Falta talle", ["Código", "Descripción", "Cantidad", "Motivo", "Talles en stock",
                                           "Nros. de factura"], [20, 46, 10, 50, 70, 50])
                 for g in sorted(falta.values(), key=lambda g: str(g["it"].get("codigo"))):
-                    ops = "; ".join(f"{v.talle} {v.color}: {cat.barra(v) or 'sin código propio'}" for v in g["posibles"])
+                    ops = "; ".join(f"{v.talle} {v.color}: {cat.barra(v) or 'sin BARRACLI propio'}" for v in g["posibles"])
                     wt.append([g["it"].get("codigo"), g["it"].get("descripcion"), g["cant"], g["motivo"],
                                ops[:32000], ", ".join(g["nros"])[:32000]])
             if info is not None:
