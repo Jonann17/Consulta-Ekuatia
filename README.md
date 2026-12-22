@@ -34,6 +34,7 @@ La primera vez, Selenium descarga el driver del navegador, así que necesita int
 Separa por tienda las facturas de un período (por ejemplo las recuperadas después del hackeo), aunque todas se hayan emitido desde la misma caja, para hacer la salida de inventario de cada tienda.
 Hay dos formas de que distinga las tiendas, y se pueden usar juntas:
 - **Bases de productos (si tienes una por tienda):** en la pestaña *Bases de productos* agrega el archivo de cada tienda (.xlsx o .csv con la columna de código). Si una sola tienda tiene todos los productos de la factura, va a esa tienda. Si los tienen las dos, si hay productos de una y de otra, o si alguno no está en ninguna base, no se decide solo con la base: usa lo aprendido o te pregunta. Al final dice cuántos de los productos vendidos encontró en las bases.
+- **Numeración:** si cada tienda lleva su propia numeración aunque las dos usen 001-001 (por ejemplo 0001028… y 0003104… el mismo día), la app lo nota sola. Las facturas que los productos no definen van a la tienda de sus facturas vecinas, y si los productos y la numeración se contradicen, te pregunta. Necesita las bases de productos.
 - **Aprender con este mes**, como se explica abajo.
 
 1. **Aprender con este mes:** genera con el proceso automático un Excel con las facturas de este mes de cada tienda. También sirve un reporte de ventas por tienda con la columna de código. Agrégalos a cada tienda y toca *Aprender*. El robot aprende qué productos vende cada tienda y, para productos nuevos, qué tipo de artículo por las palabras de la descripción (por ejemplo «DEPORTIVO» o «RUNNING» en Performance). Además hace una prueba con 1 de cada 5 facturas de cada tienda, que no usa para aprender: dice cuánto acierta en cada tienda y cuántas asignaría solo a la tienda equivocada. Si son muchas, avisa: conviene agregar más facturas o subir la seguridad mínima.
@@ -45,11 +46,22 @@ Hay dos formas de que distinga las tiendas, y se pueden usar juntas:
    - la factura tiene productos nunca vistos y lo conocido no alcanza por sí solo.
 4. **Resultado:** un Excel con las hojas *Resumen*, *Salida NY Store* y *Salida New York Performance* (cantidad por producto, para el RPA de salida de inventario), *Facturas* (tienda, seguridad y motivo de cada una), *Detalle* y *Revisar a mano*.
 5. **Un Excel por tienda para el RPA:** en la misma carpeta quedan `<resultado> - NY Store.xlsx` y `<resultado> - New York Performance.xlsx`. La primera hoja, *Salida*, tiene una fila por producto: Código, Descripción, Cantidad, Unidad y Facturas. También traen *Detalle* (cada producto de cada factura) y *Facturas*. Se suma solo lo que tiene exactamente el mismo código y unidad. Las facturas sin decidir no están en ninguno de los dos.
+6. **Códigos de barras:** si las bases son el *Relatório de Estoque de Produto* de Sisplan (columnas CODIGO, TAM y BARRA28 / BARRACLI / BARRA), cada Excel trae además la hoja *Código de barras*, con una fila por talle y su BARRACLI, que es el código que se carga en Sisplan. Los talles sin BARRACLI propio van a *Falta talle*. El código de barras cambia con cada talle: el robot lo toma del código de barras o del talle que diga la factura, y nunca adivina. Lo que no puede saber queda en *Falta talle*, con los talles en stock y sus códigos.
 
 Las notas de crédito y otros documentos que no son facturas no se cuentan como salida ni se preguntan.
 
 **Límite a tener en cuenta:** si las dos tiendas venden muchos de los mismos productos, una factura con solo esos productos no se puede distinguir. El robot la pregunta. Igual, si una tienda vende mucho más que la otra, algunas facturas de la tienda chica pueden quedar en la grande. La prueba de *Aprender* muestra cuántas. Como opciones, hay **reglas** («campo + condición → tienda», que mandan sobre lo aprendido) y las **bases de productos**, que también pueden ser un solo archivo con una columna de tienda.
 El aprendizaje y la configuración se guardan en `%APPDATA%\ConsultaEkuatia`.
+
+### Salida de inventario en Sisplan (RPA)
+Carga la hoja *Código de barras* de una tienda en *Movimentações › Produto › Saída Manual Prod.*
+1. Elige el Excel de la tienda y escribe el documento. El depósito sale del Excel: NY Store usa `[0000] - SALON` y New York Performance `[0002] - SALON 02`.
+2. *Abrir Sisplan*, inicia sesión en el navegador y toca *Ya inicié sesión: confirmar automatización*. La app no pide ni guarda tu contraseña.
+3. El robot abre la pantalla, llena la cabecera y por cada talle pone primero la cantidad y después el código de barras. Comprueba que cada fila aparezca en la lista; si algo no es como esperaba, pregunta.
+4. Cuando termina con lo seguro, muestra las ventas de las que no sabe el talle (una fila por unidad, con los talles en stock) para que elijas. Toca *Seguir cargando* y agrega las elegidas. Las que dejes sin elegir no se cargan. También puedes abrir esa lista antes, con *Elegir talles dudosos*.
+5. **El robot no guarda.** Revisa la lista, guarda en Sisplan y toca *Ya guardé en Sisplan*.
+
+La app recuerda qué filas ya se cargaron, para no descontarlas dos veces si se corta, y avisa si una factura ya se cargó desde otro Excel. Empieza con 1 fila. Si no reconoce la pantalla, guarda una captura y el HTML junto al Excel; pueden tener datos de la empresa.
 
 ### En las dos ventanas de consulta
 - **CSV con CDC.** Si no lo eliges, *Iniciar* te lo pide. Busca cualquier número de 44 dígitos, así que funciona con el CSV de Marangatu tal cual.

@@ -14,10 +14,10 @@ import os
 import sys
 import threading
 
-from PyQt6.QtCore import QObject, Qt, QThread, QUrl, pyqtSignal
+from PyQt6.QtCore import QDate, QObject, Qt, QThread, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QFont
 from PyQt6.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog, QFormLayout, QFrame,
     QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox,
     QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QSpinBox, QTableWidget,
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
@@ -25,6 +25,7 @@ from PyQt6.QtWidgets import (
 
 import facturas_core as core
 import tienda
+import sisplan_web
 import updater
 from version import __version__
 
@@ -1244,7 +1245,8 @@ class VentanaTiendas(QMainWindow):
                 productos = (tienda.cargar_productos(cfg, tienda.codigos_vendidos(facturas))
                              if cfg.usar_productos else None)
                 cob = tienda.cobertura(facturas, productos, cfg.tiendas) if productos is not None else None
-                datos = (n, tienda.clasificar_con_modelo(facturas, cfg, modelo, productos), cob)
+                catalogos = tienda.cargar_catalogos(cfg) if cfg.usar_productos else {}
+                datos = (n, tienda.clasificar_con_modelo(facturas, cfg, modelo, productos), cob, catalogos)
                 senal = self.senales.clasificado
             except Exception as e:  # noqa: BLE001
                 datos, senal = (n, str(e)), self.senales.error
@@ -1257,7 +1259,7 @@ class VentanaTiendas(QMainWindow):
         self.hilo.start()
 
     def _revisar(self, datos):
-        n, resultados, cobertura = datos
+        n, resultados, cobertura, catalogos = datos
         if n != self.corrida:
             return  # corrida vieja (la ventana se cerró o se empezó otra)
         flojas = [t for t, k in cobertura["por_tienda"].items() if k < 0.05 * cobertura["total"]] if cobertura else []
@@ -1297,9 +1299,10 @@ class VentanaTiendas(QMainWindow):
             try:
                 tienda.verificar_escribibles([salida] + [tienda.nombre_por_tienda(salida, t) for t in tiendas])
                 tienda.escribir_salida(resultados, salida, tiendas)
-                por_tienda = tienda.escribir_por_tienda(resultados, salida, tiendas)
+                barras: dict = {}
+                por_tienda = tienda.escribir_por_tienda(resultados, salida, tiendas, catalogos, barras)
                 datos = (n, (tienda.resumen(resultados, tiendas), len(dudosas), manuales, resultados, decisiones,
-                             por_tienda, cobertura))
+                             por_tienda, cobertura, barras))
                 senal = self.senales.listo
             except Exception as e:  # noqa: BLE001
                 datos, senal = (n, str(e)), self.senales.error
@@ -1312,7 +1315,7 @@ class VentanaTiendas(QMainWindow):
         self.hilo.start()
 
     def _listo(self, datos):
-        n, (cuenta, dudosas, manuales, resultados, decisiones, por_tienda, cobertura) = datos
+        n, (cuenta, dudosas, manuales, resultados, decisiones, por_tienda, cobertura, barras) = datos
         if n != self.corrida:
             return
         # Se aprende recién cuando el Excel quedó guardado (cada CDC una sola vez).
@@ -1333,6 +1336,11 @@ class VentanaTiendas(QMainWindow):
         self.estado.setText(f"Terminado. {partes}")
         texto = f"Listo.\n\n{partes}\n\nUn Excel por tienda para el RPA:\n"
         texto += "\n".join(f"• {t}: {os.path.basename(r)}" for t, r in por_tienda.items())
+        if barras:
+            texto += "\n\nCon código de barras:\n" + "\n".join(
+                f"• {t}: {con:g} de {con + sin:g} unidades" for t, (con, sin) in barras.items())
+            if any(sin for _, sin in barras.values()):
+                texto += "\nEl resto está en la hoja «Falta talle»: el robot de Sisplan te pregunta el talle al final."
         if dudosas:
             texto += f"\n\nEl robot dudó en {dudosas} factura(s); decidiste {manuales}."
         if cuenta.get(tienda.SIN_DETERMINAR):
@@ -1407,11 +1415,501 @@ class BuscadorUpdate(QObject):
     error = pyqtSignal(str)
 
 
+class _SenalesSisplan(QObject):
+    log = pyqtSignal(str)
+    estado = pyqtSignal(str)
+    progreso = pyqtSignal(int, int)
+    sesion = pyqtSignal()
+    pregunta = pyqtSignal(str, object)
+    fin = pyqtSignal(str)
+    error = pyqtSignal(str)
+
+
+class DialogoTalles(QDialog):
+    """Ventas de las que el robot no sabe el talle: la persona elige, una fila por unidad."""
+
+    def __init__(self, padre, dudas, registro):
+        super().__init__(padre)
+        self.setWindowTitle(f"Elegir el talle de las ventas dudosas — {NOMBRE}")
+        self.resize(1100, 620)
+        firmes, antes = registro.unidades_firmes(), registro.eleccion()
+        self.unidades = [(d, u) for d in dudas for u in d.unidades if u not in firmes]
+        a_mano = [d for d in dudas if not d.opciones]
+        v = QVBoxLayout(self)
+        t = QLabel(f"La factura no dice qué talle se vendió en {len(self.unidades)} unidad(es). Elige el talle de las que sepas; "
+                   "las que dejes «sin elegir» no se cargan y puedes volver después." +
+                   (f" Otros {len(a_mano)} producto(s) no tienen un BARRACLI para elegir: están en el Excel, hoja «Falta "
+                    "talle», para cargar a mano." if a_mano else ""))
+        t.setWordWrap(True)
+        v.addWidget(t)
+        self.tabla = QTableWidget(len(self.unidades), 5)
+        self.tabla.setHorizontalHeaderLabels(["Código", "Descripción", "Nros. de factura", "Por qué", "Talle vendido"])
+        hh = self.tabla.horizontalHeader()
+        for i, ancho in enumerate((130, 270, 160, 190)):
+            self.tabla.setColumnWidth(i, ancho)
+        hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.combos = []
+        for fila, (d, u) in enumerate(self.unidades):
+            for col, texto in enumerate((d.codigo, d.descripcion, ", ".join(d.facturas), d.motivo)):
+                it = QTableWidgetItem(texto)
+                it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                it.setToolTip(texto)
+                self.tabla.setItem(fila, col, it)
+            c = ComboSinRueda()
+            c.addItem("(sin elegir)", "")
+            for o in d.opciones:
+                c.addItem(f"{o.talle} · {o.color} · stock {o.stock or '?'} · {o.barra}", o.barra)
+            c.setCurrentIndex(max(0, c.findData(antes.get(u, ""))))
+            self.tabla.setCellWidget(fila, 4, c)
+            self.combos.append(c)
+        v.addWidget(self.tabla, 1)
+        h = QHBoxLayout()
+        b = QPushButton("Marcar los que tienen un solo talle en stock")
+        b.setToolTip("Puede fallar si se vendió otro talle que ya se agotó.")
+        b.clicked.connect(self._unicos)
+        h.addWidget(b)
+        h.addStretch()
+        no = QPushButton("Cancelar")
+        no.clicked.connect(self.reject)
+        si = QPushButton("Guardar elección")
+        si.setObjectName("primario")
+        si.clicked.connect(self._aceptar)
+        h.addWidget(no)
+        h.addWidget(si)
+        v.addLayout(h)
+
+    def _unicos(self):
+        for c in self.combos:
+            if c.count() == 2:
+                c.setCurrentIndex(1)
+
+    def eleccion(self) -> dict:
+        return {u: c.currentData() for (_, u), c in zip(self.unidades, self.combos) if c.currentData()}
+
+    def _aceptar(self):
+        cuenta: dict[str, int] = {}
+        for b in self.eleccion().values():
+            cuenta[b] = cuenta.get(b, 0) + 1
+        stock = {o.barra: o for d, _ in self.unidades for o in d.opciones}
+        pasados = []
+        for b, n in cuenta.items():
+            try:
+                if n > float(stock[b].stock.replace(",", ".")):
+                    pasados.append(f"• {stock[b].codigo} talle {stock[b].talle}: elegiste {n}, stock {stock[b].stock}")
+            except ValueError:
+                pass
+        if pasados and QMessageBox.question(self, NOMBRE, "Elegiste más unidades que las que hay en stock:\n\n" +
+                                            "\n".join(pasados[:10]) + "\n\n¿Guardar igual?") != QMessageBox.StandardButton.Yes:
+            return
+        self.accept()
+
+
+class VentanaSisplan(QMainWindow):
+    titulo = "Salida de inventario (Sisplan)"
+    descripcion = ("RPA: carga en Sisplan Web la salida manual de una tienda, con la cantidad y el código de barras de cada "
+                   "talle. Tú inicias sesión y confirmas. El robot no guarda: al final revisas la lista y guardas tú.")
+
+    def __init__(self, principal):
+        super().__init__()
+        self.principal = principal
+        self.setWindowTitle(f"{self.titulo} — {NOMBRE}")
+        self.resize(820, 780)
+        self.cancelar = threading.Event()
+        self.confirmado = threading.Event()
+        self._respondido = threading.Event()
+        self._respuesta = 0
+        self.hilo: threading.Thread | None = None
+        self.robot = None
+        self.filas: list = []      # seguras + las que eligió la persona
+        self.seguras: list = []
+        self.dudas: list = []
+        self.registro = None
+        self.senales = s = _SenalesSisplan()
+        s.log.connect(lambda m: self.log.appendPlainText(m))
+        s.estado.connect(lambda m: self.estado.setText(m))
+        s.progreso.connect(self._progreso)
+        s.sesion.connect(lambda: self.b_confirmar.setEnabled(True))
+        s.pregunta.connect(self._preguntar)
+        s.fin.connect(self._fin)
+        s.error.connect(self._error)
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        lay = QVBoxLayout(central)
+        lay.setContentsMargins(16, 14, 16, 14)
+        t = QLabel(self.titulo)
+        t.setObjectName("titulo")
+        d = QLabel(self.descripcion)
+        d.setObjectName("subtitulo")
+        d.setWordWrap(True)
+        lay.addWidget(t)
+        lay.addWidget(d)
+
+        self.g_datos = QGroupBox("Datos de la salida")
+        f = QFormLayout(self.g_datos)
+        self.excel = QLineEdit()
+        self.excel.setReadOnly(True)
+        self.excel.setPlaceholderText("Excel de UNA tienda, hecho con el Comprobador de tienda")
+        f.addRow("Excel de la tienda:", VentanaProceso._con_boton(self.excel, self._elegir_excel))
+        self.info = QLabel("")
+        self.info.setObjectName("subtitulo")
+        self.info.setWordWrap(True)
+        f.addRow("", self.info)
+        self.documento = QLineEdit()
+        self.documento.setPlaceholderText("Número de documento para esta salida")
+        f.addRow("Documento:", self.documento)
+        self.fecha = QDateEdit(QDate.currentDate())
+        self.fecha.setCalendarPopup(True)
+        self.fecha.setDisplayFormat("dd/MM/yyyy")
+        f.addRow("Fecha del movimiento:", self.fecha)
+        self.tipo = ComboSinRueda()
+        for k, v in sisplan_web.TIPOS_SAIDA.items():
+            self.tipo.addItem(f"[{k}] - {v}", k)
+        f.addRow("Tipo de salida:", self.tipo)
+        self.l_deposito = QLabel("—")
+        f.addRow("Depósito:", self.l_deposito)
+        self.maximo = QSpinBox()
+        self.maximo.setRange(0, 100_000)
+        self.maximo.setSpecialValueText("todas")
+        self.maximo.setValue(1)
+        self.maximo.setToolTip("Empieza con 1 fila para comprobar que todo sale bien. En 0 carga todas.")
+        f.addRow("Cuántas filas cargar ahora:", self.maximo)
+        fila = QWidget()
+        h = QHBoxLayout(fila)
+        h.setContentsMargins(0, 0, 0, 0)
+        self.navegador = QComboBox()
+        self.navegador.addItems(["Edge", "Chrome"])
+        self.envio = QComboBox()
+        self.envio.addItems(["Enter (como el lector)", "Botón +"])
+        h.addWidget(self.navegador)
+        h.addWidget(QLabel("Enviar el código con:"))
+        h.addWidget(self.envio)
+        h.addStretch()
+        f.addRow("Navegador:", fila)
+        lay.addWidget(self.g_datos)
+
+        h = QHBoxLayout()
+        self.b_abrir = QPushButton("1. Abrir Sisplan")
+        self.b_abrir.setObjectName("primario")
+        self.b_abrir.clicked.connect(self._iniciar)
+        self.b_confirmar = QPushButton("2. Ya inicié sesión: confirmar automatización")
+        self.b_confirmar.setObjectName("primario")
+        self.b_confirmar.setEnabled(False)
+        self.b_confirmar.clicked.connect(self._confirmar)
+        self.b_detener = QPushButton("■  Detener")
+        self.b_detener.setEnabled(False)
+        self.b_detener.clicked.connect(self._detener)
+        for b in (self.b_abrir, self.b_confirmar, self.b_detener):
+            h.addWidget(b)
+        h.addStretch()
+        lay.addLayout(h)
+        h = QHBoxLayout()
+        self.b_guarde = QPushButton("3. Ya guardé en Sisplan")
+        self.b_guarde.clicked.connect(lambda: self._cerrar_carga(True))
+        self.b_descarte = QPushButton("No guardé: descartar esta carga")
+        self.b_descarte.clicked.connect(lambda: self._cerrar_carga(False))
+        self.b_talles = QPushButton("Elegir talles dudosos…")
+        self.b_talles.clicked.connect(self._elegir_talles)
+        h.addWidget(self.b_guarde)
+        h.addWidget(self.b_descarte)
+        h.addWidget(self.b_talles)
+        h.addStretch()
+        lay.addLayout(h)
+        self.barra = QProgressBar()
+        self.barra.setValue(0)
+        lay.addWidget(self.barra)
+        self.estado = QLabel("Elige el Excel de la tienda.")
+        self.estado.setObjectName("estado")
+        self.estado.setWordWrap(True)
+        lay.addWidget(self.estado)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        lay.addWidget(self.log, 1)
+        self._botones()
+
+    # ------------------------------------------------------------ archivo
+    def _elegir_excel(self):
+        r, _ = QFileDialog.getOpenFileName(self, "Excel de una tienda", "", "Excel (*.xlsx)")
+        if r:
+            self.cargar_excel(r)
+
+    def cargar_excel(self, ruta):
+        if self.registro and self.registro.sin_confirmar():
+            QMessageBox.warning(self, NOMBRE, "Primero dime si guardaste en Sisplan la carga anterior (botones del paso 3).")
+            return
+        self.excel.clear()
+        self.filas, self.seguras, self.dudas, self.registro = [], [], [], None
+        try:
+            filas = sisplan_web.leer_filas(ruta)
+            dudas = sisplan_web.leer_dudas(ruta)
+            if not filas and not any(d.opciones for d in dudas):
+                raise ValueError("Este Excel no tiene nada para cargar con código de barras.")
+            deps = sorted({f.deposito for f in filas} | {o.deposito for d in dudas for o in d.opciones})
+            if len(deps) != 1 or deps[0] not in sisplan_web.DEPOSITOS:
+                raise ValueError(f"El Excel debe ser de un solo depósito de Sisplan y tiene: {', '.join(deps) or 'ninguno'}.")
+            registro = sisplan_web.Registro(filas, ruta, dudas=dudas)
+        except Exception as e:  # noqa: BLE001
+            self.info.setText("✗ " + str(e))
+            self._botones()
+            return
+        self.seguras, self.dudas, self.registro = filas, dudas, registro
+        self.filas = filas + registro.elegidas()
+        self.excel.setText(ruta)
+        self.l_deposito.setText(f"[{deps[0]}] - {sisplan_web.DEPOSITOS[deps[0]]}")
+        self._resumen()
+        self._botones()
+        if registro.sin_confirmar():
+            QMessageBox.warning(self, NOMBRE, f"La última vez quedaron {registro.sin_confirmar()} fila(s) cargadas en Sisplan "
+                                              "sin confirmar. Fíjate en Sisplan si esa salida se guardó y toca el botón que "
+                                              "corresponda en el paso 3.")
+
+    def _pendientes(self) -> list:
+        # las que Sisplan ya rechazó van al final
+        return sorted((f for f in self.filas if self.registro.estado(f) not in ("cargado", "guardado")),
+                      key=lambda f: self.registro.estado(f) == "omitido")
+
+    def _resumen(self):
+        guardadas = sum(self.registro.estado(f) == "guardado" for f in self.filas)
+        p = self._pendientes()
+        dudosas = sum(n for _, n in self.registro.sin_elegir(self.dudas))
+        a_mano = sum(not d.opciones for d in self.dudas)
+        self.info.setText(f"{len(self.filas)} talles, {sum(f.cantidad for f in self.filas)} unidades · ya guardados: "
+                          f"{guardadas} · faltan: {len(p)}." +
+                          (f" Dudosas: {dudosas} unidad(es) sin talle; las eliges al final." if dudosas else "") +
+                          (f" {a_mano} producto(s) sin BARRACLI: a mano." if a_mano else ""))
+
+    def _elegir_talles(self):
+        d = DialogoTalles(self, self.dudas, self.registro)
+        if d.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.registro.elegir(self.dudas, d.eleccion())
+        self.filas = self.seguras + self.registro.elegidas()
+        self._resumen()
+        self._botones()
+        self._exportar()
+        n = len(self._pendientes())
+        self.estado.setText(f"Hay {n} fila(s) listas para cargar. Toca «{self.b_abrir.text()}»." if n else "No elegiste talles.")
+
+    def _botones(self):
+        ocupada = self.ocupada()
+        pendiente = bool(self.registro and self.registro.sin_confirmar())
+        self.g_datos.setEnabled(not ocupada)
+        # con el navegador todavía abierto se puede seguir agregando a la misma salida
+        self.b_abrir.setEnabled(not ocupada and bool(self.filas) and (not pendiente or self.robot is not None))
+        self.b_abrir.setText("Seguir cargando" if self.robot is not None else "1. Abrir Sisplan")
+        self.b_detener.setEnabled(ocupada)
+        if not ocupada:
+            self.b_confirmar.setEnabled(False)
+        self.b_guarde.setEnabled(pendiente and not ocupada)
+        self.b_descarte.setEnabled(pendiente and not ocupada)
+        firmes = self.registro.unidades_firmes() if self.registro else set()
+        n = sum(u not in firmes for d in self.dudas for u in d.unidades)
+        self.b_talles.setText(f"Elegir talles dudosos ({n})…" if n else "Elegir talles dudosos…")
+        self.b_talles.setEnabled(bool(n) and not ocupada)
+
+    # ------------------------------------------------------------ proceso
+    def _iniciar(self):
+        if self.ocupada():
+            return
+        if self.robot is not None and self.robot.cerrado():
+            self._soltar_navegador()
+            self._botones()
+            if self.registro.sin_confirmar():
+                QMessageBox.warning(self, NOMBRE, "Se cerró el navegador. Fíjate si la salida se guardó y usa los botones del "
+                                                  "paso 3 antes de empezar otra.")
+                return
+        doc = self.documento.text().strip()
+        if not doc:
+            QMessageBox.warning(self, NOMBRE, "Escribe el número de documento.")
+            return
+        filas = self._pendientes()
+        if not filas:
+            QMessageBox.information(self, NOMBRE, "No falta cargar ninguna fila de este Excel.")
+            return
+        rep = self.registro.repetidas(filas)
+        if rep:
+            ej = "\n".join(f"• {f}" for f in rep[:8])
+            if QMessageBox.question(self, NOMBRE, f"⚠ {len(rep)} fila(s) tienen facturas que ya cargaste desde otro Excel:\n\n"
+                                    f"{ej}\n\nSi sigues, ese stock se descuenta dos veces. ¿Seguir igual?",
+                                    defaultButton=QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+        if self.maximo.value():
+            filas = filas[:self.maximo.value()]
+        cab = sisplan_web.Cabecera(doc, filas[0].deposito, self.tipo.currentData(), fecha=self.fecha.date().toPyDate())
+        self.cancelar.clear()
+        self.confirmado.clear()
+        self.barra.setMaximum(len(filas))
+        self.barra.setValue(0)
+        self.hilo = threading.Thread(target=self._tarea, daemon=True,
+                                     args=(filas, cab, self.navegador.currentText(), self.envio.currentIndex() == 1))
+        self.hilo.start()
+        self._botones()
+
+    def _tarea(self, filas, cab, navegador, con_boton):
+        """En el hilo de trabajo."""
+        s = self.senales
+        try:
+            if self.robot is None:
+                import ekuatia_web
+
+                s.estado.emit("Abriendo el navegador…")
+                self.robot = sisplan_web.SalidaManual(ekuatia_web.abrir_navegador(navegador), self._pedir, s.estado.emit,
+                                                      self.cancelar.is_set)
+                self.robot.abrir_login()
+            self.robot.con_boton = con_boton
+            s.estado.emit("Inicia sesión en Sisplan y después toca «Ya inicié sesión: confirmar automatización».")
+            s.sesion.emit()
+            while True:
+                while not self.confirmado.wait(0.3):
+                    if self.cancelar.is_set():
+                        raise sisplan_web.Detenido("Detenido por ti.")
+                    if self.robot.cerrado():
+                        raise sisplan_web.Detenido("Se cerró el navegador.")
+                if self.robot.sesion_iniciada():
+                    break
+                self.confirmado.clear()
+                s.estado.emit("Sisplan todavía está en la pantalla de inicio de sesión. Entra y vuelve a confirmar.")
+                s.sesion.emit()
+            self.robot.abrir_pantalla()
+            en_lista, esperadas = self.robot.lista()["total"], self.registro.sin_confirmar()
+            if en_lista != esperadas and self._pedir(
+                    f"La lista de Sisplan tiene {en_lista} fila(s) y el robot cargó {esperadas} en esta salida. "
+                    "¿Seguir agregando a esa lista?", ["Seguir", "Detener"]) != 0:
+                raise sisplan_web.Detenido("Detenido por ti.")
+            for n, f in enumerate(filas, 1):
+                s.estado.emit(f"Cargando {n} de {len(filas)}: {f}")
+                estado, detalle = self.robot.cargar(f, cab)
+                self.registro.marcar(f, estado, detalle)
+                s.log.emit(f"{'✓' if estado == 'cargado' else '✗ OMITIDA'}  {f}" + (f"  ({detalle})" if detalle else ""))
+                s.progreso.emit(n, len(filas))
+                if self.cancelar.is_set():
+                    raise sisplan_web.Detenido("Detenido por ti.")
+            s.fin.emit("")
+        except sisplan_web.Detenido as e:
+            s.fin.emit(str(e) + self._diagnostico(str(e)))
+        except Exception as e:  # noqa: BLE001
+            s.error.emit(str(e).split("\n")[0][:400] + self._diagnostico("error"))
+
+    def _diagnostico(self, motivo) -> str:
+        if self.robot is None or "por ti" in motivo or "cerró" in motivo:
+            return ""
+        try:
+            ruta = self.robot.diagnostico(os.path.dirname(self.excel.text()))
+        except Exception:  # noqa: BLE001
+            return ""
+        return f"\n\nGuardé una captura de la pantalla para poder ajustar el robot en:\n{ruta}"
+
+    def _pedir(self, texto, opciones) -> int:
+        """Desde el hilo de trabajo: muestra la pregunta en la ventana y espera la respuesta."""
+        self._respondido.clear()
+        self.senales.pregunta.emit(texto, opciones)
+        while not self._respondido.wait(0.2):
+            if self.cancelar.is_set():
+                raise sisplan_web.Detenido("Detenido por ti.")
+        return self._respuesta
+
+    def _preguntar(self, texto, opciones):
+        m = QMessageBox(self)
+        m.setWindowTitle(NOMBRE)
+        m.setIcon(QMessageBox.Icon.Question)
+        m.setText(texto)
+        m.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
+        botones = [m.addButton(o, QMessageBox.ButtonRole.ActionRole) for o in opciones]
+        m.setEscapeButton(botones[-1])
+        m.exec()
+        self._respuesta = botones.index(m.clickedButton()) if m.clickedButton() in botones else len(opciones) - 1
+        self._respondido.set()
+
+    def _confirmar(self):
+        self.b_confirmar.setEnabled(False)
+        self.confirmado.set()
+
+    def _detener(self):
+        self.cancelar.set()
+        self.estado.setText("Deteniendo…")
+
+    def _progreso(self, n, total):
+        self.barra.setMaximum(total)
+        self.barra.setValue(n)
+
+    def _terminar(self):
+        if self.hilo:
+            self.hilo.join(5)
+        if self.robot is not None and self.robot.cerrado():
+            self._soltar_navegador()
+        self._resumen()
+        self._botones()
+        self._exportar()
+
+    def _exportar(self):
+        base, _ = os.path.splitext(self.excel.text())
+        try:
+            self.registro.exportar(self.filas, base + " - carga.csv", self.dudas)
+        except OSError as e:
+            self.log.appendPlainText(f"No se pudo guardar el resumen de la carga: {e}")
+
+    def _fin(self, msg):
+        self._terminar()
+        n = self.registro.sin_confirmar()
+        texto = (msg or "Carga terminada.") + (
+            f"\n\nHay {n} fila(s) cargadas en la pantalla de Sisplan, sin guardar. Revisa la lista, guarda en Sisplan y toca "
+            "«Ya guardé en Sisplan»." if n else "")
+        self.estado.setText(texto.replace("\n\n", " "))
+        QMessageBox.information(self, NOMBRE, texto)
+        # terminó con todo lo seguro: ahora lo dudoso, sobre la misma salida
+        if not msg and all(self.registro.estado(f) for f in self.filas) and self.registro.sin_elegir(self.dudas):
+            self._elegir_talles()
+
+    def _error(self, msg):
+        self._terminar()
+        self.estado.setText("Error.")
+        self.log.appendPlainText("ERROR: " + msg)
+        QMessageBox.critical(self, NOMBRE, msg + "\n\nAntes de seguir, compara la lista de Sisplan con el registro de abajo.")
+
+    def _cerrar_carga(self, guardado):
+        n = self.registro.sin_confirmar()
+        texto = (f"¿Confirmas que Sisplan guardó la salida con las {n} fila(s)? No se van a volver a cargar." if guardado else
+                 f"¿Confirmas que NO se guardó? Las {n} fila(s) van a quedar otra vez como pendientes. Cierra o limpia la "
+                 "pantalla en Sisplan antes de empezar de nuevo.")
+        if QMessageBox.question(self, NOMBRE, texto) != QMessageBox.StandardButton.Yes:
+            return
+        self.registro.confirmar(guardado)
+        self._exportar()
+        self._resumen()
+        self._botones()
+        self.estado.setText("Listo: esas filas quedaron como guardadas." if guardado else "Listo: esas filas quedan pendientes.")
+
+    def _soltar_navegador(self):
+        if self.robot is not None:
+            self.robot.cerrar()
+            self.robot = None
+
+    def ocupada(self) -> bool:
+        return bool(self.hilo and self.hilo.is_alive())
+
+    def sin_guardar(self) -> bool:
+        return self.ocupada() or bool(self.robot is not None and self.registro and self.registro.sin_confirmar())
+
+    def closeEvent(self, ev):
+        if not self.cancelar.is_set() and self.sin_guardar():
+            if QMessageBox.question(self, NOMBRE, "Hay filas cargadas en Sisplan sin confirmar, o una carga en curso. Si cierras, "
+                                    "también se cierra ese navegador y se pierde lo que no guardaste. ¿Cerrar igual?") \
+                    != QMessageBox.StandardButton.Yes:
+                ev.ignore()
+                return
+        self.cancelar.set()
+        if self.hilo:
+            self.hilo.join(5)
+        self._soltar_navegador()
+        self._botones()
+        ev.accept()
+
+
 class Principal(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(TITULO)
-        self.setFixedSize(620, 500)
+        self.setFixedSize(620, 590)
         self.ventanas: dict[type, QMainWindow] = {}
 
         central = QWidget()
@@ -1431,6 +1929,7 @@ class Principal(QMainWindow):
             (VentanaAutomatica, "Web service SIFEN con el certificado de la empresa. Sin intervención."),
             (VentanaSemiautomatica, "RPA en el navegador sobre e-Kuatia. Tú resuelves el CAPTCHA de cada factura."),
             (VentanaTiendas, "Aprende qué vende cada tienda y separa las facturas por tienda para la salida de inventario."),
+            (VentanaSisplan, "RPA que carga en Sisplan Web la salida manual de cada tienda. Tú inicias sesión y guardas."),
         ):
             b = QPushButton(clase.titulo)
             b.setObjectName("grande")
@@ -1474,10 +1973,10 @@ class Principal(QMainWindow):
         v.activateWindow()
 
     def _ocupada(self):
-        return any(v.ocupada() for v in self.ventanas.values())
+        return any(v.sin_guardar() if isinstance(v, VentanaSisplan) else v.ocupada() for v in self.ventanas.values())
 
     def closeEvent(self, ev):
-        if self._ocupada() and QMessageBox.question(self, NOMBRE, "Hay consultas en curso. ¿Cerrar de todos modos?") \
+        if self._ocupada() and QMessageBox.question(self, NOMBRE, "Hay un proceso en curso o una salida sin guardar en Sisplan. ¿Cerrar de todos modos?") \
                 != QMessageBox.StandardButton.Yes:
             ev.ignore()
             return
