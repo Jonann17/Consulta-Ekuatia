@@ -443,6 +443,7 @@ class Variante:
     talle: str
     barras: dict[str, str] = field(default_factory=dict)  # columna -> código de barras
     deposito: str = ""
+    stock: str = ""
 
     @property
     def clave(self):
@@ -530,7 +531,7 @@ def leer_catalogo(ruta: str) -> list[Variante]:
         return str(int(x) if isinstance(x, float) and x.is_integer() else x).strip()
 
     return [Variante(v(f, "CODIGO"), v(f, "DESC_PRODUTO"), v(f, "DESCCOR") or v(f, "COR"), v(f, "TAM"),
-                     {c: b for c in barras if (b := v(f, c))}, v(f, "DEPOSITO")) for f in filas if v(f, "CODIGO")]
+                     {c: b for c in barras if (b := v(f, c))}, v(f, "DEPOSITO"), v(f, "QTDE")) for f in filas if v(f, "CODIGO")]
 
 
 def cargar_catalogos(cfg: ConfigTiendas) -> dict[str, Catalogo]:
@@ -1013,7 +1014,8 @@ def escribir_por_tienda(resultados: list[Resultado], ruta: str, tiendas: list[st
     Hojas: «Salida» (una fila por producto con la cantidad total a descontar),
     «Detalle» (una fila por producto de cada factura) y «Facturas». Si la base de
     la tienda trae códigos de barras, también «Código de barras» (una fila por
-    talle, para cargar escaneando) y «Falta talle» (lo que hay que cargar a mano);
+    talle, para cargar escaneando) y «Falta talle» (lo que la persona tiene que decidir; los talles
+    posibles van en «Opciones de talle»);
     entre las dos suman lo mismo que «Salida». info: {tienda: (unidades con código, sin código)}. Solo
     facturas ya asignadas a esa tienda: ni notas de crédito ni las sin decidir.
     """
@@ -1077,11 +1079,16 @@ def escribir_por_tienda(resultados: list[Resultado], ruta: str, tiendas: list[st
                             *(v.barras.get(c) for c in _BARRAS), ", ".join(g["nros"])[:32000]])
             if falta:
                 wt = hoja("Falta talle", ["Código", "Descripción", "Cantidad", "Motivo", "Talles en stock",
-                                          "Nros. de factura"], [20, 46, 10, 50, 70, 50])
-                for g in sorted(falta.values(), key=lambda g: str(g["it"].get("codigo"))):
+                                          "Nros. de factura", "Nº"], [20, 46, 10, 50, 70, 50, 6])
+                wo = hoja("Opciones de talle", ["Nº", "Código de barras", "Código", "Descripción", "Talle", "Color",
+                                                "Depósito", "Stock"], [6, 20, 20, 46, 9, 14, 10, 8])
+                for n, g in enumerate(sorted(falta.values(), key=lambda g: str(g["it"].get("codigo"))), 1):
+                    for v in g["posibles"]:
+                        if cat.barra(v):
+                            wo.append([n, cat.barra(v), v.codigo, v.descripcion, v.talle, v.color, v.deposito, v.stock])
                     ops = "; ".join(f"{v.talle} {v.color}: {cat.barra(v) or 'sin BARRACLI propio'}" for v in g["posibles"])
                     wt.append([g["it"].get("codigo"), g["it"].get("descripcion"), g["cant"], g["motivo"],
-                               ops[:32000], ", ".join(g["nros"])[:32000]])
+                               ops[:32000], ", ".join(g["nros"])[:32000], n])
             if info is not None:
                 info[t] = (sum(g["cant"] for g in con.values()), sum(g["cant"] for g in falta.values()))
 

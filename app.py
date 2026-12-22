@@ -1340,7 +1340,7 @@ class VentanaTiendas(QMainWindow):
             texto += "\n\nCon código de barras:\n" + "\n".join(
                 f"• {t}: {con:g} de {con + sin:g} unidades" for t, (con, sin) in barras.items())
             if any(sin for _, sin in barras.values()):
-                texto += "\nEl resto está en la hoja «Falta talle» de cada archivo, para cargar a mano."
+                texto += "\nEl resto está en la hoja «Falta talle»: el robot de Sisplan te pregunta el talle al final."
         if dudosas:
             texto += f"\n\nEl robot dudó en {dudosas} factura(s); decidiste {manuales}."
         if cuenta.get(tienda.SIN_DETERMINAR):
@@ -1425,6 +1425,85 @@ class _SenalesSisplan(QObject):
     error = pyqtSignal(str)
 
 
+class DialogoTalles(QDialog):
+    """Ventas de las que el robot no sabe el talle: la persona elige, una fila por unidad."""
+
+    def __init__(self, padre, dudas, registro):
+        super().__init__(padre)
+        self.setWindowTitle(f"Elegir el talle de las ventas dudosas — {NOMBRE}")
+        self.resize(1100, 620)
+        firmes, antes = registro.unidades_firmes(), registro.eleccion()
+        self.unidades = [(d, u) for d in dudas for u in d.unidades if u not in firmes]
+        a_mano = [d for d in dudas if not d.opciones]
+        v = QVBoxLayout(self)
+        t = QLabel(f"La factura no dice qué talle se vendió en {len(self.unidades)} unidad(es). Elige el talle de las que sepas; "
+                   "las que dejes «sin elegir» no se cargan y puedes volver después." +
+                   (f" Otros {len(a_mano)} producto(s) no tienen un BARRACLI para elegir: están en el Excel, hoja «Falta "
+                    "talle», para cargar a mano." if a_mano else ""))
+        t.setWordWrap(True)
+        v.addWidget(t)
+        self.tabla = QTableWidget(len(self.unidades), 5)
+        self.tabla.setHorizontalHeaderLabels(["Código", "Descripción", "Nros. de factura", "Por qué", "Talle vendido"])
+        hh = self.tabla.horizontalHeader()
+        for i, ancho in enumerate((130, 270, 160, 190)):
+            self.tabla.setColumnWidth(i, ancho)
+        hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.combos = []
+        for fila, (d, u) in enumerate(self.unidades):
+            for col, texto in enumerate((d.codigo, d.descripcion, ", ".join(d.facturas), d.motivo)):
+                it = QTableWidgetItem(texto)
+                it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                it.setToolTip(texto)
+                self.tabla.setItem(fila, col, it)
+            c = ComboSinRueda()
+            c.addItem("(sin elegir)", "")
+            for o in d.opciones:
+                c.addItem(f"{o.talle} · {o.color} · stock {o.stock or '?'} · {o.barra}", o.barra)
+            c.setCurrentIndex(max(0, c.findData(antes.get(u, ""))))
+            self.tabla.setCellWidget(fila, 4, c)
+            self.combos.append(c)
+        v.addWidget(self.tabla, 1)
+        h = QHBoxLayout()
+        b = QPushButton("Marcar los que tienen un solo talle en stock")
+        b.setToolTip("Puede fallar si se vendió otro talle que ya se agotó.")
+        b.clicked.connect(self._unicos)
+        h.addWidget(b)
+        h.addStretch()
+        no = QPushButton("Cancelar")
+        no.clicked.connect(self.reject)
+        si = QPushButton("Guardar elección")
+        si.setObjectName("primario")
+        si.clicked.connect(self._aceptar)
+        h.addWidget(no)
+        h.addWidget(si)
+        v.addLayout(h)
+
+    def _unicos(self):
+        for c in self.combos:
+            if c.count() == 2:
+                c.setCurrentIndex(1)
+
+    def eleccion(self) -> dict:
+        return {u: c.currentData() for (_, u), c in zip(self.unidades, self.combos) if c.currentData()}
+
+    def _aceptar(self):
+        cuenta: dict[str, int] = {}
+        for b in self.eleccion().values():
+            cuenta[b] = cuenta.get(b, 0) + 1
+        stock = {o.barra: o for d, _ in self.unidades for o in d.opciones}
+        pasados = []
+        for b, n in cuenta.items():
+            try:
+                if n > float(stock[b].stock.replace(",", ".")):
+                    pasados.append(f"• {stock[b].codigo} talle {stock[b].talle}: elegiste {n}, stock {stock[b].stock}")
+            except ValueError:
+                pass
+        if pasados and QMessageBox.question(self, NOMBRE, "Elegiste más unidades que las que hay en stock:\n\n" +
+                                            "\n".join(pasados[:10]) + "\n\n¿Guardar igual?") != QMessageBox.StandardButton.Yes:
+            return
+        self.accept()
+
+
 class VentanaSisplan(QMainWindow):
     titulo = "Salida de inventario (Sisplan)"
     descripcion = ("RPA: carga en Sisplan Web la salida manual de una tienda, con la cantidad y el código de barras de cada "
@@ -1441,7 +1520,9 @@ class VentanaSisplan(QMainWindow):
         self._respuesta = 0
         self.hilo: threading.Thread | None = None
         self.robot = None
-        self.filas: list = []
+        self.filas: list = []      # seguras + las que eligió la persona
+        self.seguras: list = []
+        self.dudas: list = []
         self.registro = None
         self.senales = s = _SenalesSisplan()
         s.log.connect(lambda m: self.log.appendPlainText(m))
@@ -1527,8 +1608,11 @@ class VentanaSisplan(QMainWindow):
         self.b_guarde.clicked.connect(lambda: self._cerrar_carga(True))
         self.b_descarte = QPushButton("No guardé: descartar esta carga")
         self.b_descarte.clicked.connect(lambda: self._cerrar_carga(False))
+        self.b_talles = QPushButton("Elegir talles dudosos…")
+        self.b_talles.clicked.connect(self._elegir_talles)
         h.addWidget(self.b_guarde)
         h.addWidget(self.b_descarte)
+        h.addWidget(self.b_talles)
         h.addStretch()
         lay.addLayout(h)
         self.barra = QProgressBar()
@@ -1554,18 +1638,22 @@ class VentanaSisplan(QMainWindow):
             QMessageBox.warning(self, NOMBRE, "Primero dime si guardaste en Sisplan la carga anterior (botones del paso 3).")
             return
         self.excel.clear()
-        self.filas, self.registro = [], None
+        self.filas, self.seguras, self.dudas, self.registro = [], [], [], None
         try:
             filas = sisplan_web.leer_filas(ruta)
-            deps = sorted({f.deposito for f in filas})
+            dudas = sisplan_web.leer_dudas(ruta)
+            if not filas and not any(d.opciones for d in dudas):
+                raise ValueError("Este Excel no tiene nada para cargar con código de barras.")
+            deps = sorted({f.deposito for f in filas} | {o.deposito for d in dudas for o in d.opciones})
             if len(deps) != 1 or deps[0] not in sisplan_web.DEPOSITOS:
                 raise ValueError(f"El Excel debe ser de un solo depósito de Sisplan y tiene: {', '.join(deps) or 'ninguno'}.")
-            registro = sisplan_web.Registro(filas, ruta)
+            registro = sisplan_web.Registro(filas, ruta, dudas=dudas)
         except Exception as e:  # noqa: BLE001
             self.info.setText("✗ " + str(e))
             self._botones()
             return
-        self.filas, self.registro = filas, registro
+        self.seguras, self.dudas, self.registro = filas, dudas, registro
+        self.filas = filas + registro.elegidas()
         self.excel.setText(ruta)
         self.l_deposito.setText(f"[{deps[0]}] - {sisplan_web.DEPOSITOS[deps[0]]}")
         self._resumen()
@@ -1576,13 +1664,31 @@ class VentanaSisplan(QMainWindow):
                                               "corresponda en el paso 3.")
 
     def _pendientes(self) -> list:
-        return [f for f in self.filas if self.registro.estado(f) not in ("cargado", "guardado")]
+        # las que Sisplan ya rechazó van al final
+        return sorted((f for f in self.filas if self.registro.estado(f) not in ("cargado", "guardado")),
+                      key=lambda f: self.registro.estado(f) == "omitido")
 
     def _resumen(self):
         guardadas = sum(self.registro.estado(f) == "guardado" for f in self.filas)
         p = self._pendientes()
+        dudosas = sum(n for _, n in self.registro.sin_elegir(self.dudas))
+        a_mano = sum(not d.opciones for d in self.dudas)
         self.info.setText(f"{len(self.filas)} talles, {sum(f.cantidad for f in self.filas)} unidades · ya guardados: "
-                          f"{guardadas} · faltan: {len(p)}. Lo de la hoja «Falta talle» se carga a mano.")
+                          f"{guardadas} · faltan: {len(p)}." +
+                          (f" Dudosas: {dudosas} unidad(es) sin talle; las eliges al final." if dudosas else "") +
+                          (f" {a_mano} producto(s) sin BARRACLI: a mano." if a_mano else ""))
+
+    def _elegir_talles(self):
+        d = DialogoTalles(self, self.dudas, self.registro)
+        if d.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.registro.elegir(self.dudas, d.eleccion())
+        self.filas = self.seguras + self.registro.elegidas()
+        self._resumen()
+        self._botones()
+        self._exportar()
+        n = len(self._pendientes())
+        self.estado.setText(f"Hay {n} fila(s) listas para cargar. Toca «{self.b_abrir.text()}»." if n else "No elegiste talles.")
 
     def _botones(self):
         ocupada = self.ocupada()
@@ -1596,6 +1702,10 @@ class VentanaSisplan(QMainWindow):
             self.b_confirmar.setEnabled(False)
         self.b_guarde.setEnabled(pendiente and not ocupada)
         self.b_descarte.setEnabled(pendiente and not ocupada)
+        firmes = self.registro.unidades_firmes() if self.registro else set()
+        n = sum(u not in firmes for d in self.dudas for u in d.unidades)
+        self.b_talles.setText(f"Elegir talles dudosos ({n})…" if n else "Elegir talles dudosos…")
+        self.b_talles.setEnabled(bool(n) and not ocupada)
 
     # ------------------------------------------------------------ proceso
     def _iniciar(self):
@@ -1734,7 +1844,7 @@ class VentanaSisplan(QMainWindow):
     def _exportar(self):
         base, _ = os.path.splitext(self.excel.text())
         try:
-            self.registro.exportar(self.filas, base + " - carga.csv")
+            self.registro.exportar(self.filas, base + " - carga.csv", self.dudas)
         except OSError as e:
             self.log.appendPlainText(f"No se pudo guardar el resumen de la carga: {e}")
 
@@ -1746,6 +1856,9 @@ class VentanaSisplan(QMainWindow):
             "«Ya guardé en Sisplan»." if n else "")
         self.estado.setText(texto.replace("\n\n", " "))
         QMessageBox.information(self, NOMBRE, texto)
+        # terminó con todo lo seguro: ahora lo dudoso, sobre la misma salida
+        if not msg and all(self.registro.estado(f) for f in self.filas) and self.registro.sin_elegir(self.dudas):
+            self._elegir_talles()
 
     def _error(self, msg):
         self._terminar()

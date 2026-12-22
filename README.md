@@ -58,7 +58,8 @@ Carga la hoja *Código de barras* de una tienda en *Movimentações › Produto 
 1. Elige el Excel de la tienda y escribe el documento. El depósito sale del Excel: NY Store usa `[0000] - SALON` y New York Performance `[0002] - SALON 02`.
 2. *Abrir Sisplan*, inicia sesión en el navegador y toca *Ya inicié sesión: confirmar automatización*. La app no pide ni guarda tu contraseña.
 3. El robot abre la pantalla, llena la cabecera y por cada talle pone primero la cantidad y después el código de barras. Comprueba que cada fila aparezca en la lista; si algo no es como esperaba, pregunta.
-4. **El robot no guarda.** Revisa la lista, guarda en Sisplan y toca *Ya guardé en Sisplan*.
+4. Cuando termina con lo seguro, muestra las ventas de las que no sabe el talle (una fila por unidad, con los talles en stock) para que elijas. Toca *Seguir cargando* y agrega las elegidas. Las que dejes sin elegir no se cargan. También puedes abrir esa lista antes, con *Elegir talles dudosos*.
+5. **El robot no guarda.** Revisa la lista, guarda en Sisplan y toca *Ya guardé en Sisplan*.
 
 La app recuerda qué filas ya se cargaron, para no descontarlas dos veces si se corta, y avisa si una factura ya se cargó desde otro Excel. Empieza con 1 fila. Si no reconoce la pantalla, guarda una captura y el HTML junto al Excel; pueden tener datos de la empresa.
 

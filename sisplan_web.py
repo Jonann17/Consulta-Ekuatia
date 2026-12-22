@@ -47,9 +47,63 @@ class Fila:
     color: str
     deposito: str = ""
     facturas: list[str] = field(default_factory=list)
+    clave: str = ""  # identifica la fila en el registro; una elegida a mano puede repetir el código de barras
+    stock: str = ""
+
+    def __post_init__(self):
+        self.clave = self.clave or self.barra
 
     def __str__(self):
         return f"{self.barra} · {self.codigo} · talle {self.talle} · {self.cantidad} u."
+
+
+@dataclass
+class Duda:
+    """Venta de la que no se sabe el talle. opciones: los talles en stock que se pueden cargar."""
+    numero: str
+    codigo: str
+    descripcion: str
+    cantidad: int
+    motivo: str
+    facturas: list[str]
+    opciones: list[Fila] = field(default_factory=list)
+
+    @property
+    def unidades(self) -> list[str]:
+        """Una clave por unidad vendida: cada una puede ser de un talle distinto."""
+        return [f"{self.numero}-{i}" for i in range(1, self.cantidad + 1)] if self.opciones else []
+
+
+def leer_dudas(ruta: str) -> list[Duda]:
+    """Hoja «Falta talle» con las opciones de «Opciones de talle» ([] si el Excel no las tiene)."""
+    from openpyxl import load_workbook
+
+    wb = load_workbook(ruta, read_only=True, data_only=True)
+    try:
+        if not {"Falta talle", "Opciones de talle"} <= set(wb.sheetnames):
+            return []
+
+        def tabla(nombre):
+            filas = wb[nombre].iter_rows(values_only=True)
+            cab = [str(c) for c in next(filas, ())]
+            for f in filas:
+                yield {c: "" if x is None else str(x).strip() for c, x in zip(cab, f)}
+
+        dudas = {}
+        for f in tabla("Falta talle"):
+            cant = float(f["Cantidad"] or 0)
+            if cant > 0:
+                # una cantidad con decimales no se puede repartir por talle: queda sin opciones, a mano
+                dudas[f["Nº"]] = Duda(f["Nº"], f["Código"], f["Descripción"], int(cant) if cant == int(cant) else 0,
+                                      f["Motivo"], [x for x in f["Nros. de factura"].split(", ") if x])
+        for f in tabla("Opciones de talle"):
+            d = dudas.get(f["Nº"])
+            if d and d.cantidad:
+                d.opciones.append(Fila(f["Código de barras"], 1, f["Código"], f["Descripción"], f["Talle"], f["Color"],
+                                       f["Depósito"], stock=f["Stock"]))
+        return list(dudas.values())
+    finally:
+        wb.close()
 
 
 def leer_filas(ruta: str) -> list[Fila]:
@@ -91,8 +145,6 @@ def leer_filas(ruta: str) -> list[Fila]:
         vistos.add(barra)
         filas.append(Fila(barra, int(cant), v(f, "Código"), v(f, "Descripción"), v(f, "Talle"), v(f, "Color"),
                           v(f, "Depósito"), [x for x in v(f, "Nros. de factura").split(", ") if x]))
-    if not filas:
-        raise ValueError("La hoja «Código de barras» no tiene filas para cargar.")
     return filas
 
 
@@ -104,19 +156,58 @@ class Registro:
     (la persona confirmó que guardó en Sisplan) y «omitido» (hay que hacerla a mano).
     """
 
-    def __init__(self, filas: list[Fila], archivo: str = "", carpeta: Path | None = None):
+    def __init__(self, filas: list[Fila], archivo: str = "", carpeta: Path | None = None, dudas: list[Duda] = ()):
         self.carpeta = Path(carpeta or tienda._carpeta_datos() / "cargas_sisplan")
-        texto = json.dumps(sorted([f.barra, f.cantidad, f.deposito, *f.facturas] for f in filas))
+        texto = json.dumps([sorted([f.barra, f.cantidad, f.deposito, *f.facturas] for f in filas),
+                            [[d.numero, d.codigo, d.cantidad, *d.facturas, *(o.barra for o in d.opciones)] for d in dudas]])
         self.ruta = self.carpeta / f"{hashlib.sha256(texto.encode()).hexdigest()[:20]}.json"
         self.datos = {"archivo": archivo, "filas": {}}
         if self.ruta.exists():
             self.datos = json.loads(self.ruta.read_text(encoding="utf-8"))
 
     def estado(self, f: Fila) -> str:
-        return self.datos["filas"].get(f.barra, {}).get("estado", "")
+        return self.datos["filas"].get(f.clave, {}).get("estado", "")
+
+    # Talles que eligió la persona: [{"fila": {...}, "unidades": [...]}]
+    def _firme(self, x: dict) -> bool:
+        return self.datos["filas"].get(x["fila"]["clave"], {}).get("estado") in ("cargado", "guardado")
+
+    def elegidas(self) -> list[Fila]:
+        return [Fila(**x["fila"]) for x in self.datos.get("elegidas", [])]
+
+    def unidades_firmes(self) -> set[str]:
+        """Unidades cuyo talle ya se cargó en Sisplan: no se pueden volver a elegir."""
+        return {u for x in self.datos.get("elegidas", []) if self._firme(x) for u in x["unidades"]}
+
+    def eleccion(self) -> dict[str, str]:
+        """{unidad: código de barras} de lo elegido que todavía se puede cambiar."""
+        return {u: x["fila"]["barra"] for x in self.datos.get("elegidas", []) if not self._firme(x) for u in x["unidades"]}
+
+    def elegir(self, dudas: list[Duda], eleccion: dict[str, str]):
+        """Reemplaza lo elegido que todavía no se cargó. Una fila por código de barras."""
+        firmes = self.unidades_firmes()
+        elegidas = [x for x in self.datos.get("elegidas", []) if self._firme(x)]
+        for x in self.datos.get("elegidas", []):
+            if not self._firme(x):
+                self.datos["filas"].pop(x["fila"]["clave"], None)
+        self.datos["ronda"] = ronda = self.datos.get("ronda", 0) + 1
+        nuevas: dict[str, dict] = {}
+        for d in dudas:
+            opciones = {o.barra: o for o in d.opciones}
+            for u in d.unidades:
+                o = opciones.get(eleccion.get(u, ""))
+                if o is None or u in firmes:
+                    continue
+                x = nuevas.setdefault(o.barra, {"fila": {**vars(o), "cantidad": 0, "facturas": [],
+                                                         "clave": f"{o.barra}#{ronda}"}, "unidades": []})
+                x["fila"]["cantidad"] += 1
+                x["fila"]["facturas"] = list(dict.fromkeys(x["fila"]["facturas"] + d.facturas))
+                x["unidades"].append(u)
+        self.datos["elegidas"] = elegidas + list(nuevas.values())
+        self._escribir()
 
     def marcar(self, f: Fila, estado: str, detalle: str = ""):
-        self.datos["filas"][f.barra] = {"estado": estado, "detalle": detalle, "facturas": f.facturas,
+        self.datos["filas"][f.clave] = {"estado": estado, "detalle": detalle, "facturas": f.facturas,
                                         "cantidad": f.cantidad, "hora": datetime.now().isoformat(timespec="seconds")}
         self._escribir()
 
@@ -151,17 +242,27 @@ class Registro:
                 continue
             for b, x in otras.items():
                 if x.get("estado") in ("cargado", "guardado"):
-                    antes.setdefault(b, set()).update(x.get("facturas", []))
+                    antes.setdefault(b.split("#")[0], set()).update(x.get("facturas", []))
         return [f for f in filas if antes.get(f.barra, set()) & set(f.facturas)]
 
-    def exportar(self, filas: list[Fila], ruta: str):
+    def sin_elegir(self, dudas: list[Duda]) -> list[tuple[Duda, int]]:
+        """Dudas con opciones y cuántas unidades siguen sin talle."""
+        hechas = self.unidades_firmes() | set(self.eleccion())
+        return [(d, n) for d in dudas if (n := sum(u not in hechas for u in d.unidades))]
+
+    def exportar(self, filas: list[Fila], ruta: str, dudas: list[Duda] = ()):
         with open(ruta, "w", newline="", encoding="utf-8-sig") as fh:
             w = csv.writer(fh, delimiter=";")
             w.writerow(["Código de barras", "Código", "Descripción", "Talle", "Color", "Cantidad", "Estado", "Detalle"])
             for f in filas:
-                x = self.datos["filas"].get(f.barra, {})
+                x = self.datos["filas"].get(f.clave, {})
                 w.writerow([f.barra, f.codigo, f.descripcion, f.talle, f.color, f.cantidad,
                             x.get("estado") or "pendiente", x.get("detalle", "")])
+            for d, n in self.sin_elegir(dudas):
+                w.writerow(["", d.codigo, d.descripcion, "", "", n, "sin elegir talle", d.motivo])
+            for d in dudas:
+                if not d.opciones:
+                    w.writerow(["", d.codigo, d.descripcion, "", "", d.cantidad or "", "cargar a mano", d.motivo])
 
 
 # --------------------------------------------------------------- JavaScript

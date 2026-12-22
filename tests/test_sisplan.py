@@ -62,6 +62,43 @@ def test_archivos():
     assert "omitido;no existe" in (d / "r.csv").read_text(encoding="utf-8-sig")
 
 
+def test_dudas():
+    d = Path(tempfile.mkdtemp())
+    cat = T.Catalogo([T.Variante("RUN1", "CALZADO RUN", "NEGRO", t, {"BARRACLI": b} if b else {}, "0002", "1")
+                      for t, b in (("8", "780"), ("9", "790"), ("10", ""))] + [T.Variante("SIN", "X", "ROJO", "M", {}, "0002")])
+    f = T.FacturaT(cdc="1" * 44, numero="001-001-0000001", campos={"Tipo Documento": "Factura"}, items=[
+        {"codigo": "RUN1", "descripcion": "CALZADO RUN", "cantidad": 3}, {"codigo": "SIN", "descripcion": "X", "cantidad": 1},
+        {"codigo": "NOESTA", "descripcion": "Y", "cantidad": 1}])
+    ruta = T.escribir_por_tienda([T.Resultado(f, "B", "")], str(d / "s.xlsx"), ["B"], {"B": cat})["B"]
+    filas, dudas = S.leer_filas(ruta), S.leer_dudas(ruta)
+    assert filas == [] and len(dudas) == 3                        # todo dudoso: el Excel igual sirve
+    (run,) = [x for x in dudas if x.opciones]
+    assert run.cantidad == 3 and [(o.barra, o.stock) for o in run.opciones] == [("780", "1"), ("790", "1")]
+    u = run.unidades
+    r = S.Registro(filas, carpeta=d / "r", dudas=dudas)
+    assert r.sin_elegir(dudas) == [(run, 3)]
+    r.elegir(dudas, {u[0]: "780", u[1]: "780"})
+    r = S.Registro(filas, carpeta=d / "r", dudas=dudas)           # se guarda
+    (e,) = r.elegidas()
+    assert (e.barra, e.cantidad, e.talle, e.deposito, e.facturas) == ("780", 2, "8", "0002", ["001-001-0000001"])
+    assert r.eleccion() == {u[0]: "780", u[1]: "780"} and r.sin_elegir(dudas) == [(run, 1)]
+    r.elegir(dudas, {u[0]: "780", u[1]: "790"})                   # cambia de idea antes de cargar
+    assert sorted((x.barra, x.cantidad) for x in r.elegidas()) == [("780", 1), ("790", 1)]
+    a = next(x for x in r.elegidas() if x.barra == "780")
+    r.marcar(a, "cargado")
+    r.elegir(dudas, {u[0]: "790", u[2]: "780"})                   # lo cargado no se toca; el mismo código, otra fila
+    es = r.elegidas()
+    assert [(x.barra, x.cantidad, r.estado(x)) for x in es] == [("780", 1, "cargado"), ("780", 1, "")]
+    assert es[0].clave != es[1].clave and r.unidades_firmes() == {u[0]}
+    otra = [fila("780", facturas=("001-001-0000001",))]
+    assert S.Registro(otra, carpeta=d / "r").repetidas(otra) == otra
+    r.confirmar(False)                                            # no guardó: se puede volver a elegir
+    assert not r.unidades_firmes()
+    r.exportar(r.elegidas(), str(d / "x.csv"), dudas)
+    t = (d / "x.csv").read_text(encoding="utf-8-sig")
+    assert "sin elegir talle" in t and t.count("cargar a mano") == 2
+
+
 # ------------------------------------------------------- navegador real
 class _Servidor(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
@@ -157,6 +194,7 @@ def test_navegador():
 
 if __name__ == "__main__":
     test_archivos()
+    test_dudas()
     if os.environ.get("NAVEGADOR"):
         test_navegador()
     print("OK")

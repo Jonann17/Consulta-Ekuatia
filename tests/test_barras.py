@@ -52,7 +52,7 @@ def test_todo():
     info = {}
     rutas = T.escribir_por_tienda([T.Resultado(f, NY, "")], str(d / "s.xlsx"), cfg.tiendas, cats, info)
     wb = load_workbook(rutas[NY])
-    assert wb.sheetnames == ["Salida", "Código de barras", "Falta talle", "Detalle", "Facturas"]
+    assert wb.sheetnames == ["Salida", "Código de barras", "Falta talle", "Opciones de talle", "Detalle", "Facturas"]
     con = [r[:2] for r in wb["Código de barras"].iter_rows(min_row=2, values_only=True)]
     assert sorted(con) == [("0780007", 1), ("7800", 2)]         # texto: conserva los ceros
     assert sum(r[2] for r in wb["Falta talle"].iter_rows(min_row=2, values_only=True)) == 5
