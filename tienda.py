@@ -133,7 +133,7 @@ class Resultado:
     sugerida: str = ""                    # lo que propuso el modelo (o la base de productos)
     probabilidades: dict[str, float] = field(default_factory=dict)
     revisar: bool = False                 # el modelo no estaba seguro
-    base: str = ""                        # qué dijo la base de productos: "", "mezcla", "sugiere"
+    base: str = ""                        # qué dijo la base de productos: "", "propia", "mezcla", "sugiere"
 
 
 # ------------------------------------------------------------ normalizar
@@ -729,6 +729,8 @@ def clasificar(facturas: list[FacturaT], cfg: ConfigTiendas,
             if conocidos and len(unicas) == 1:
                 if not faltan:
                     tienda = unicas[0]
+                    if len(encontradas) == 1:
+                        base = "propia"  # ningún producto está en la otra tienda
                     motivo = (f"Base de productos: los {conocidos} ítem(s) están en {tienda}"
                               + (" (algunos también en otra tienda)" if len(encontradas) > 1 else ""))
                 else:
@@ -1522,11 +1524,68 @@ def autoevaluar(archivos: dict[str, list[str]], tiendas: list[str], umbral: floa
     return {**total, "por_tienda": por_tienda}
 
 
+# Cuando las dos tiendas facturan con el mismo 001-001 pero cada una lleva su propia numeración
+# (p. ej. 0001028… y 0003104… el mismo día), las facturas vecinas dicen de qué tienda es una.
+_VECINAS = 10         # cuántas facturas ya identificadas se miran
+_VECINAS_MIN = 5
+_VECINAS_ACUERDO = 0.9
+_VECINAS_SALTO = 60   # diferencia máxima de número
+_VECINAS_DIAS = 3
+
+
+def tienda_por_numeracion(base: list[Resultado]) -> dict[str, tuple[str, int, int]]:
+    """{cdc: (tienda, cuántas vecinas son de esa tienda, vecinas miradas)}, solo donde el acuerdo es claro.
+
+    Se apoya en las facturas que la base de productos asignó sin dudas. Si las dos
+    tiendas comparten numeración, las vecinas salen mezcladas y no dice nada.
+    """
+    from bisect import bisect_left
+    from datetime import date
+
+    def dato(f: FacturaT):
+        m = re.fullmatch(r"(\d+-\d+)-(\d+)", f.numero.strip())
+        try:
+            dia = date.fromisoformat(str(f.fecha)[:10]).toordinal()
+        except ValueError:
+            return None
+        # cada tipo de documento lleva su propia numeración
+        return ((m.group(1), f.campos.get("Tipo Documento", "")), int(m.group(2)), dia) if m else None
+
+    anclas: dict[tuple, list] = {}
+    datos = {}
+    for r in base:
+        d = dato(r.factura)
+        if d is None:
+            continue
+        datos[r.factura.cdc] = d
+        if r.base == "propia":
+            anclas.setdefault(d[0], []).append((d[1], d[2], r.factura.cdc, r.tienda))
+    for v in anclas.values():
+        v.sort()
+    out = {}
+    for cdc, (serie, n, dia) in datos.items():
+        lista = anclas.get(serie, [])
+        i = bisect_left(lista, (n - _VECINAS_SALTO,))
+        cerca = []
+        while i < len(lista) and lista[i][0] <= n + _VECINAS_SALTO:
+            num, d2, otro, t = lista[i]
+            if otro != cdc and abs(d2 - dia) <= _VECINAS_DIAS:
+                cerca.append((abs(num - n), t))
+            i += 1
+        cerca = [t for _, t in sorted(cerca)[:_VECINAS]]
+        if len(cerca) >= _VECINAS_MIN:
+            t = max(set(cerca), key=cerca.count)
+            if cerca.count(t) >= _VECINAS_ACUERDO * len(cerca):
+                out[cdc] = (t, cerca.count(t), len(cerca))
+    return out
+
+
 def clasificar_con_modelo(facturas: list[FacturaT], cfg: ConfigTiendas, modelo: Modelo | None,
                           productos: dict[str, set[str]] | None = None) -> list[Resultado]:
     """Reglas → base de productos → modelo aprendido. Marca para revisar si la seguridad es baja."""
     base = clasificar(facturas, cfg, productos)
     umbral = cfg.umbral / 100
+    numeracion = tienda_por_numeracion(base)
     out = []
     for r in base:
         if not r.factura.es_factura:
@@ -1535,6 +1594,20 @@ def clasificar_con_modelo(facturas: list[FacturaT], cfg: ConfigTiendas, modelo: 
             r.motivo = f"{r.factura.campos.get('Tipo Documento') or 'Otro documento'}: no descuenta stock"
             out.append(r)
             continue
+        num = numeracion.get(r.factura.cdc) if not r.motivo.startswith("Regla") else None
+        if num:
+            t, k, total = num
+            vecinas = f"Numeración: {k} de {total} facturas vecinas son de {t}"
+            if r.tienda == SIN_DETERMINAR:
+                r.tienda, r.seguridad, r.motivo = t, k / total, f"{vecinas}. {r.motivo}"
+                out.append(r)
+                continue
+            if r.tienda != t:
+                # los productos dicen una tienda y la numeración otra: lo decide la persona
+                r.motivo = f"Dudosa: {r.motivo}, pero {vecinas[0].lower()}{vecinas[1:]}"
+                r.tienda, r.sugerida, r.seguridad, r.revisar = SIN_DETERMINAR, t, k / total, True
+                out.append(r)
+                continue
         if r.tienda != SIN_DETERMINAR:
             r.seguridad = None if r.motivo.startswith("Regla") else 1.0
             out.append(r)

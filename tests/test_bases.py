@@ -114,6 +114,33 @@ def test_todo():
             pass
 
 
+def test_numeracion():
+    """Dos numeraciones paralelas con el mismo 001-001."""
+    cfg = T.ConfigTiendas(usar_productos=True)
+    prod = {"A": {NY}, "B": {PERF}, "C": {NY, PERF}}
+
+    def f(n, cod, dia=10, tipo="Factura electrónica"):
+        x = factura(n, *[(c, 1) for c in cod], tipo=tipo)
+        x.fecha = f"2026-11-{dia:02d}T10:00:00"
+        x.cdc = f"{tipo[0]}{n}".rjust(44, "0")
+        return x
+    fs = [f(3000 + i, "A") for i in range(12)] + [f(1000 + i, "B") for i in range(12)]
+    casos = [f(3012, "C"), f(1012, "C"), f(1013, "Z"), f(1014, "AB"), f(1015, "A"), f(2000, "C"), f(3013, "C", 25),
+             f(1016, "C", tipo="Nota de crédito electrónica")]
+    r = T.clasificar_con_modelo(fs + casos, cfg, None, prod)
+    assert all(x.tienda == NY for x in r[:12]) and all(x.tienda == PERF for x in r[12:24])
+    r = r[24:]
+    assert [x.tienda for x in r[:4]] == [NY, PERF, PERF, PERF] and "Numeración: 10 de 10" in r[0].motivo
+    assert r[4].revisar and r[4].sugerida == PERF                  # producto de NY con número de Performance
+    assert r[5].revisar and r[6].revisar                           # sin vecinas en número o en fecha
+    assert r[7].tienda == T.NO_FACTURA
+    # una sola numeración para las dos: las vecinas están mezcladas y no se usa
+    mezcla = [f(i, "AB"[i % 2]) for i in range(30)] + [f(30, "C")]
+    r = T.clasificar_con_modelo(mezcla, cfg, None, prod)
+    assert r[-1].revisar and not any(x.revisar for x in r[:-1])
+
+
 if __name__ == "__main__":
+    test_numeracion()
     test_todo()
     print("OK")

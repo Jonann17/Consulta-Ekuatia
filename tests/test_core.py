@@ -75,6 +75,13 @@ def test_todo():
     assert updater.es_mas_nueva("v1.0.10", "1.0.9") and not updater.es_mas_nueva("v1.0.0", "1.0.0")
 
 
+def test_otros_datos():
+    de = DE.replace("<dCodInt>P-001</dCodInt>", "<dCodInt>P-001</dCodInt><dParAranc>64041100</dParAranc>").replace(
+        "</gValorItem></gCamItem>", "</gValorItem><gRasMerc><dNumLote>T 42</dNumLote></gRasMerc></gCamItem>", 1)
+    assert [i["otros"] for i in core.parsear_de(de).items] == ["dParAranc=64041100; dNumLote=T 42", ""]
+
+
 if __name__ == "__main__":
+    test_otros_datos()
     test_todo()
     print("OK")

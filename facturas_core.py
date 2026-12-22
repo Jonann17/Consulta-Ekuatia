@@ -138,6 +138,26 @@ def aplanar_campos(de) -> dict[str, str]:
     return campos
 
 
+_ITEM_CONOCIDOS = {"dCodInt", "dDesProSer", "dGtin", "dInfItem", "dCantProSer", "dDesUniMed", "cUniMed"}
+
+
+def _otros_datos(item) -> str:
+    """Lo demás que la factura dice del ítem (lote, serie, código de la DNCP…), sin precios ni IVA."""
+    out = []
+
+    def recorrer(e):
+        for h in e:
+            nombre = _local(h.tag)
+            if nombre in ("gValorItem", "gCamIVA") or nombre in _ITEM_CONOCIDOS:
+                continue
+            if len(h):
+                recorrer(h)
+            elif (h.text or "").strip():
+                out.append(f"{nombre}={h.text.strip()}")
+    recorrer(item)
+    return "; ".join(out)
+
+
 def parsear_de(xml_de: str | ET.Element, cdc: str = "") -> Factura:
     """Interpreta el XML de un Documento Electrónico (rDE/DE) de SIFEN."""
     raiz = ET.fromstring(xml_de) if isinstance(xml_de, str) else xml_de
@@ -173,6 +193,7 @@ def parsear_de(xml_de: str | ET.Element, cdc: str = "") -> Factura:
             "descripcion": _texto(item, "dDesProSer"),
             "gtin": _texto(item, "dGtin"),
             "info": _texto(item, "dInfItem"),
+            "otros": _otros_datos(item),
             "cantidad": _num(_texto(item, "dCantProSer")),
             "unidad": _texto(item, "dDesUniMed"),
             "precio_unitario": _num(_texto(valor, "dPUniProSer")),
@@ -407,7 +428,7 @@ COLUMNAS = [
     ("Cantidad", 11), ("Unidad", 10), ("Precio Unitario", 16),
     ("Total Ítem", 16), ("Total Factura", 16), ("Estado", 30),
     ("Establecimiento", 15), ("Punto Exp.", 11), ("Tipo Documento", 28), ("Hora", 8),
-    ("Código de Barras", 18), ("Info Ítem", 30),
+    ("Código de Barras", 18), ("Info Ítem", 30), ("Otros Datos Ítem", 30),
 ]
 
 # Orden preferido de la hoja "Campos" (lo más útil para saber la tienda primero).
@@ -482,7 +503,7 @@ def filas_de_factura(fac: Factura, estado: str = "OK") -> list[list]:
         return [base + ["", "", None, "", None, None, fac.total, "Sin ítems"] + extras]
     return [
         base + [it["codigo"], it["descripcion"], it["cantidad"], it["unidad"],
-                it["precio_unitario"], it["total_item"], fac.total, estado] + extras + [it.get("gtin", ""), it.get("info", "")]
+                it["precio_unitario"], it["total_item"], fac.total, estado] + extras + [it.get("gtin", ""), it.get("info", ""), it.get("otros", "")]
         for it in fac.items
     ]
 

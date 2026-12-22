@@ -63,7 +63,7 @@ def test_todo():
     assert T.leer_catalogo(str(d / "simple.csv")) == []
     fac = core.Factura(cdc="1" * 44)
     fac.items = [{"codigo": "X", "descripcion": "Y", "cantidad": 1, "unidad": "UNI", "precio_unitario": 1,
-                  "total_item": 1, "gtin": "0780", "info": "T 8"}]
+                  "total_item": 1, "gtin": "0780", "info": "T 8", "otros": "dNumLote=1"}]
     core.escribir_excel(core.filas_de_factura(fac), str(d / "r.xlsx"))
     it = T.leer_reporte(str(d / "r.xlsx"))[0].items[0]
     assert it["gtin"] == "0780" and it["info"] == "T 8"
