@@ -64,6 +64,7 @@ class ConfigTiendas:
     productos_hoja: str = ""
     productos_col_tienda: str = ""
     productos_mapa: dict[str, str] = field(default_factory=dict)  # valor de la columna -> tienda
+    productos_por_tienda: dict[str, list[str]] = field(default_factory=dict)  # tienda -> bases de esa tienda
     entrenamiento: dict[str, list[str]] = field(default_factory=dict)  # tienda -> archivos de este mes
     umbral: int = 80              # % de seguridad mínimo; por debajo se pide revisión manual
     aprender_decisiones: bool = True
@@ -129,9 +130,10 @@ class Resultado:
     tienda: str
     motivo: str
     seguridad: float | None = None        # 0..1; None = decidido por regla o a mano
-    sugerida: str = ""                    # lo que propuso el modelo
+    sugerida: str = ""                    # lo que propuso el modelo (o la base de productos)
     probabilidades: dict[str, float] = field(default_factory=dict)
     revisar: bool = False                 # el modelo no estaba seguro
+    base: str = ""                        # qué dijo la base de productos: "", "mezcla", "sugiere"
 
 
 # ------------------------------------------------------------ normalizar
@@ -143,10 +145,17 @@ def _norm(texto) -> str:
 
 
 def _clave_codigo(codigo) -> str:
-    """Código de producto comparable: sin espacios ni ceros a la izquierda si es numérico."""
-    t = _norm(codigo)
+    """Código de producto comparable: sin espacios ni ceros a la izquierda si es numérico.
+
+    También quita lo que agregan los exportadores: ="0009", '0009 y 9.0.
+    """
     if isinstance(codigo, float) and codigo.is_integer():
-        t = str(int(codigo))
+        codigo = int(codigo)
+    t = _norm(codigo)
+    m = re.fullmatch(r'="?(.*?)"?', t)
+    t = (m.group(1) if m else t).strip("'\" ")
+    m = re.fullmatch(r"(\d+)\.0+", t)
+    t = m.group(1) if m else t
     return t.lstrip("0") or t if t.isdigit() else t
 
 
@@ -162,8 +171,8 @@ def _a_minutos(hora: str) -> int | None:
 
 
 # ------------------------------------------------------------ leer reporte
-def leer_reporte(ruta: str) -> list[FacturaT]:
-    """Lee el Excel del proceso automático. Omite las filas con error."""
+def leer_reporte(ruta: str, info: dict | None = None) -> list[FacturaT]:
+    """Lee el Excel del proceso automático. Omite las filas con error (info["con_error"]: cuántas facturas)."""
     from openpyxl import load_workbook
 
     wb = load_workbook(ruta, read_only=True, data_only=True)
@@ -180,11 +189,13 @@ def leer_reporte(ruta: str) -> list[FacturaT]:
         return fila[i] if i is not None and i < len(fila) and fila[i] is not None else defecto
 
     facturas: dict[str, FacturaT] = {}
+    con_error: set[str] = set()
     for fila in filas:
         cdc = str(v(fila, "CDC")).strip()
         if not cdc:
             continue
         if str(v(fila, "Estado")).startswith("Error"):
+            con_error.add(cdc)
             continue
         f = facturas.get(cdc)
         if f is None:
@@ -215,7 +226,8 @@ def leer_reporte(ruta: str) -> list[FacturaT]:
         if codigo != "" or desc != "":
             f.items.append({
                 "codigo": codigo, "descripcion": desc, "cantidad": v(fila, "Cantidad", None),
-                "unidad": v(fila, "Unidad"),
+                "unidad": v(fila, "Unidad"), "precio": v(fila, "Precio Unitario", None),
+                "total": v(fila, "Total Ítem", None),
             })
 
     if "Campos" in wb.sheetnames:
@@ -231,6 +243,8 @@ def leer_reporte(ruta: str) -> list[FacturaT]:
                 if nombre and valor not in (None, "") and nombre not in f.campos:
                     f.campos[nombre] = str(valor)
     wb.close()
+    if info is not None:
+        info["con_error"] = len(con_error - facturas.keys())
     return list(facturas.values())
 
 
@@ -261,6 +275,36 @@ def hojas(ruta: str) -> list[str]:
         wb.close()
 
 
+def _filas_hoja(ws) -> list[tuple]:
+    """Filas de una hoja, todas del mismo largo. No confía en el tamaño que declara el archivo,
+    que algunos sistemas escriben mal (se perderían filas)."""
+    if hasattr(ws, "reset_dimensions"):
+        ws.reset_dimensions()
+    filas = [tuple(f) for f in ws.iter_rows(values_only=True)]
+    ancho = max((len(f) for f in filas), default=0)
+    return [f + (None,) * (ancho - len(f)) for f in filas]
+
+
+def _filas_texto(p: Path) -> list[tuple]:
+    """Filas de un .csv/.txt, detectando codificación y separador."""
+    raw = p.read_bytes()
+    encs = ("utf-16",) if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else ("utf-8-sig", "latin-1")
+    for enc in encs:
+        try:
+            texto = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        raise ValueError(f"{p.name}: no se pudo leer el texto del archivo.")
+    lineas = texto.splitlines()
+    # separador: el que más aparece en las primeras líneas (tolera un título arriba)
+    muestra = [l for l in lineas[:50] if l.strip()]
+    sep = max(",;\t|", key=lambda s: (sum(1 for l in muestra if s in l), sum(l.count(s) for l in muestra)))
+    # línea por línea: una comilla suelta (p. ej. pulgadas) no se traga las filas siguientes
+    return [tuple(next(csv.reader([l], delimiter=sep), [])) for l in lineas]
+
+
 def _leer_tabla(ruta: str, hoja: str = "", elegir: str = "primera") -> tuple[list[str], list[tuple]]:
     """Encabezados y filas de un .xlsx/.xlsm/.csv/.txt.
 
@@ -276,11 +320,11 @@ def _leer_tabla(ruta: str, hoja: str = "", elegir: str = "primera") -> tuple[lis
         wb = load_workbook(p, read_only=True, data_only=True)
         try:
             if hoja and hoja in wb.sheetnames:
-                filas = [tuple(f) for f in wb[hoja].iter_rows(values_only=True)]
+                filas = _filas_hoja(wb[hoja])
             else:
                 candidatas = []
                 for ws in wb.worksheets:
-                    fs = [tuple(f) for f in ws.iter_rows(values_only=True)]
+                    fs = _filas_hoja(ws)
                     i = _fila_encabezado(fs)
                     if i is None:
                         continue
@@ -296,18 +340,7 @@ def _leer_tabla(ruta: str, hoja: str = "", elegir: str = "primera") -> tuple[lis
         finally:
             wb.close()
     else:
-        raw = p.read_bytes()
-        for enc in ("utf-8-sig", "latin-1"):
-            try:
-                texto = raw.decode(enc)
-                break
-            except UnicodeDecodeError:
-                continue
-        lineas = texto.splitlines()
-        # separador: el que más aparece en las primeras líneas (tolera un título arriba)
-        muestra = [l for l in lineas[:50] if l.strip()]
-        sep = max(",;\t|", key=lambda s: (sum(1 for l in muestra if s in l), sum(l.count(s) for l in muestra)))
-        filas = [tuple(f) for f in csv.reader(lineas, delimiter=sep)]
+        filas = _filas_texto(p)
     i = _fila_encabezado(filas)
     if i is None:
         raise ValueError(f"{p.name}: no se encontró la fila de encabezados.")
@@ -335,7 +368,8 @@ def _puntos_encabezado(fila) -> int:
         if t.endswith(":"):
             puntos -= 1  # «Desde:», «Hasta:»… son filtros del reporte, no columnas
             continue
-        puntos += any(p in t for p in _PALABRAS_ENCABEZADO)
+        # «IVA» solo como palabra entera: si no, «DEPORTIVA» parecería un encabezado
+        puntos += any(p in t.split() if p == "IVA" else p in t for p in _PALABRAS_ENCABEZADO)
     return puntos
 
 
@@ -377,8 +411,85 @@ def valores_columna(ruta: str, columna: str, limite: int = 200, hoja: str = "") 
     return list(vistos)
 
 
-def cargar_productos(cfg: ConfigTiendas) -> dict[str, set[str]]:
-    """{código normalizado: {tiendas}} según la base de productos y el mapa elegido."""
+def codigos_vendidos(facturas: list[FacturaT]) -> set[str]:
+    return {c for f in facturas if f.es_factura for it in f.items if (c := _clave_codigo(it.get("codigo")))}
+
+
+def leer_base_tienda(ruta: str, info: dict | None = None, vendidos: set[str] | None = None) -> set[str]:
+    """Códigos (normalizados) de la base de productos de UNA tienda, de todas las hojas que tengan código.
+
+    Si hay varias columnas de código (interno, referencia, barras…) se usa la que
+    más coincide con lo «vendido»; sin ese dato, la más probable por su nombre.
+    """
+    p = Path(ruta)
+    if p.suffix.lower() in (".xlsx", ".xlsm"):
+        from openpyxl import load_workbook
+
+        wb = load_workbook(p, read_only=True, data_only=True)
+        try:
+            tablas = [_filas_hoja(ws) for ws in wb.worksheets]
+        finally:
+            wb.close()
+    else:
+        tablas = [_filas_texto(p)]
+    codigos: set[str] = set()
+    columnas, vistas = [], []
+    for filas in tablas:
+        i = _fila_encabezado(filas)
+        if i is None:
+            continue
+        cab = [str(c or "").strip() for c in filas[i]]
+        vistas += [c for c in cab if c]
+        opciones = [(ic, {c for f in filas[i + 1:] if ic < len(f) and f[ic] is not None
+                          and (c := _clave_codigo(f[ic]))}) for ic in columnas_de_codigo(cab)]
+        if not opciones:
+            continue
+        # max devuelve la primera si empatan: la más probable por su nombre
+        ic, cods = max(opciones, key=lambda o: len(o[1] & vendidos) if vendidos else 0)
+        codigos |= cods
+        if cab[ic] not in columnas:
+            columnas.append(cab[ic])
+    if not columnas:
+        raise ValueError(f"{p.name}: no encontré la columna del código de producto "
+                         f"(columnas: {', '.join(vistas) or 'ninguna'}).")
+    if not codigos:
+        raise ValueError(f"{p.name}: no tiene ningún producto (la columna «{columnas[0]}» está vacía).")
+    if info is not None:
+        info.update(columna=", ".join(columnas), productos=len(codigos))
+    return codigos
+
+
+def cargar_productos(cfg: ConfigTiendas, vendidos: set[str] | None = None) -> dict[str, set[str]]:
+    """{código normalizado: {tiendas}}: bases de cada tienda y/o base única con columna de tienda."""
+    res: dict[str, set[str]] = {}
+    for t, rutas in cfg.productos_por_tienda.items():
+        if t not in cfg.tiendas:
+            raise ValueError(f"La base de productos {', '.join(Path(r).name for r in rutas)} es de «{t}», "
+                             "que ya no está en la lista de tiendas.")
+        for ruta in rutas:
+            for c in leer_base_tienda(ruta, vendidos=vendidos):
+                res.setdefault(c, set()).add(t)
+    if cfg.productos_ruta:
+        for c, ts in _cargar_base_unica(cfg).items():
+            res.setdefault(c, set()).update(ts)
+    # sin la base de una tienda, todo lo que venden las dos iría a la otra por error
+    vacias = [t for t in cfg.tiendas if not any(t in ts for ts in res.values())]
+    if vacias:
+        raise ValueError(f"Las bases de productos no tienen ningún producto de: {', '.join(vacias)}. "
+                         "Hacen falta las de todas las tiendas.")
+    return res
+
+
+def cobertura(facturas: list[FacturaT], productos: dict[str, set[str]], tiendas: list[str]) -> dict:
+    """Cuántos productos vendidos están en las bases: total, encontrados, compartidos y por tienda."""
+    vendidos = codigos_vendidos(facturas)
+    hallados = [c for c in vendidos if c in productos]
+    return {"total": len(vendidos), "encontrados": len(hallados),
+            "compartidos": sum(1 for c in hallados if len(productos[c]) > 1),
+            "por_tienda": {t: sum(1 for c in hallados if t in productos[c]) for t in tiendas}}
+
+
+def _cargar_base_unica(cfg: ConfigTiendas) -> dict[str, set[str]]:
     cab, filas = _leer_tabla(cfg.productos_ruta, cfg.productos_hoja)
     try:
         ic = cab.index(cfg.productos_col_codigo)
@@ -458,6 +569,7 @@ def clasificar(facturas: list[FacturaT], cfg: ConfigTiendas,
             if cumple(r, f):
                 tienda, motivo = r.tienda, f"Regla {i}: {r.campo} {r.operador} «{r.valor}»"
                 break
+        sugerida = base = ""
         if tienda is None and productos:
             encontradas: dict[str, int] = {}
             conocidos = 0
@@ -467,19 +579,30 @@ def clasificar(facturas: list[FacturaT], cfg: ConfigTiendas,
                     conocidos += 1
                     for t in ts:
                         encontradas[t] = encontradas.get(t, 0) + 1
+            faltan = len(f.items) - conocidos
+            # la tienda que tiene TODOS los productos conocidos de la factura (si hay una sola)
             unicas = [t for t, n in encontradas.items() if n == conocidos]
-            if conocidos and len(encontradas) == 1:
-                tienda = next(iter(encontradas))
-                motivo = f"Productos: {conocidos} de {len(f.items)} ítem(s) solo se venden en {tienda}"
-            elif conocidos and len(unicas) == 1 and len(encontradas) > 1:
-                # todos los productos conocidos están en esa tienda (y algunos también en otras)
-                tienda = unicas[0]
-                motivo = f"Productos: la única tienda que tiene todos los ítems es {tienda}"
-            elif encontradas:
-                motivo = "Productos de varias tiendas: " + ", ".join(sorted(encontradas))
+            if conocidos and len(unicas) == 1:
+                if not faltan:
+                    tienda = unicas[0]
+                    motivo = (f"Base de productos: los {conocidos} ítem(s) están en {tienda}"
+                              + (" (algunos también en otra tienda)" if len(encontradas) > 1 else ""))
+                else:
+                    # hay productos que no están en ninguna base: se sugiere, pero no se decide solo
+                    sugerida, base = unicas[0], "sugiere"
+                    motivo = (f"Base de productos: {conocidos} ítem(s) apuntan a {sugerida}, pero {faltan} "
+                              "no están en ninguna base")
+            elif conocidos and not unicas:
+                base = "mezcla"
+                motivo = "Base de productos: hay ítems que solo están en " + " y otros que solo están en ".join(
+                    sorted(encontradas)) + " (factura mezclada)"
+            elif conocidos:
+                motivo = "Base de productos: todos los ítems están en las dos tiendas"
+            elif f.items:
+                motivo = "Base de productos: ningún ítem está en las bases"
         if tienda is None:
             tienda, motivo = SIN_DETERMINAR, motivo or "Ninguna regla cumplió"
-        resultados.append(Resultado(f, tienda, motivo))
+        resultados.append(Resultado(f, tienda, motivo, sugerida=sugerida, base=base))
     return resultados
 
 
@@ -618,6 +741,25 @@ def _hoja(nombre: str, usados: set) -> str:
     return n
 
 
+def _clave_salida(it: dict) -> tuple:
+    """Se suma solo lo que tiene exactamente el mismo código y la misma unidad («1» y «001» pueden ser
+    productos distintos en el sistema)."""
+    codigo = str(it.get("codigo") if it.get("codigo") is not None else "").strip()
+    return codigo or "DESC:" + _norm(it.get("descripcion")), _norm(it.get("unidad"))
+
+
+def verificar_escribibles(rutas: list[str]):
+    """Avisa antes de escribir nada si algún archivo está abierto: si no, quedarían unos nuevos y otros viejos."""
+    for r in rutas:
+        if os.path.exists(r):
+            try:
+                with open(r, "r+b"):
+                    pass
+            except OSError as e:
+                raise PermissionError(f"No se puede escribir {os.path.basename(r)} (Permission denied). "
+                                      "No se cambió ningún archivo.") from e
+
+
 def escribir_salida(resultados: list[Resultado], ruta: str, tiendas: list[str]):
     """Excel para el RPA de salida de inventario, una hoja por tienda."""
     from openpyxl import Workbook
@@ -661,7 +803,7 @@ def escribir_salida(resultados: list[Resultado], ruta: str, tiendas: list[str]):
             if r.tienda != t or not r.factura.es_factura:
                 continue
             for it in r.factura.items:
-                clave = _clave_codigo(it.get("codigo")) or "DESC:" + _norm(it.get("descripcion"))
+                clave = _clave_salida(it)
                 g = agrupado.setdefault(clave, {"codigo": it.get("codigo"), "desc": it.get("descripcion"),
                                                 "unidad": it.get("unidad"), "cant": 0, "nros": []})
                 g["cant"] += _num(it.get("cantidad")) or 0
@@ -709,6 +851,72 @@ def escribir_salida(resultados: list[Resultado], ruta: str, tiendas: list[str]):
 
     os.makedirs(os.path.dirname(os.path.abspath(ruta)), exist_ok=True)
     wb.save(ruta)
+
+
+def nombre_por_tienda(ruta: str, tienda: str) -> str:
+    """«salida.xlsx» + «NY Store» -> «salida - NY Store.xlsx» (en la misma carpeta)."""
+    p = Path(ruta)
+    limpio = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", tienda).strip(" .") or "tienda"
+    return str(p.with_name(f"{p.stem} - {limpio}.xlsx"))
+
+
+def escribir_por_tienda(resultados: list[Resultado], ruta: str, tiendas: list[str]) -> dict[str, str]:
+    """Un Excel por tienda para el RPA de salida de inventario. Devuelve {tienda: ruta}.
+
+    Hojas: «Salida» (una fila por producto con la cantidad total a descontar),
+    «Detalle» (una fila por producto de cada factura) y «Facturas». Solo
+    facturas ya asignadas a esa tienda: ni notas de crédito ni las sin decidir.
+    """
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    rutas = {}
+    for t in tiendas:
+        suyas = [r.factura for r in resultados if r.tienda == t and r.factura.es_factura]
+        wb = Workbook()
+
+        def hoja(nombre, cab, anchos, primera=False):
+            ws = wb.active if primera else wb.create_sheet()
+            ws.title = nombre
+            ws.append(cab)
+            for i, ancho in enumerate(anchos, 1):
+                c = ws.cell(row=1, column=i)
+                c.font = Font(bold=True, color="FFFFFF")
+                c.fill = PatternFill("solid", fgColor="1F4E78")
+                ws.column_dimensions[get_column_letter(i)].width = ancho
+            ws.freeze_panes = "A2"
+            return ws
+
+        ws = hoja("Salida", ["Código", "Descripción", "Cantidad", "Unidad", "Facturas"], [18, 46, 12, 10, 10], True)
+        agrupado: dict[str, dict] = {}
+        for f in suyas:
+            for it in f.items:
+                clave = _clave_salida(it)
+                g = agrupado.setdefault(clave, {"codigo": it.get("codigo"), "desc": it.get("descripcion"),
+                                                "unidad": it.get("unidad"), "cant": 0, "facts": set()})
+                g["cant"] += _num(it.get("cantidad")) or 0
+                g["facts"].add(f.cdc)
+        for g in sorted(agrupado.values(), key=lambda g: str(g["codigo"])):
+            ws.append([g["codigo"], g["desc"], g["cant"], g["unidad"], len(g["facts"])])
+
+        wd = hoja("Detalle", ["Nro. Factura", "Fecha", "Código", "Descripción", "Cantidad", "Unidad",
+                              "Precio Unitario", "Total Ítem", "CDC"], [18, 20, 18, 46, 12, 10, 14, 14, 48])
+        for f in suyas:
+            for it in f.items:
+                wd.append([f.numero, f.fecha, it.get("codigo"), it.get("descripcion"), _num(it.get("cantidad")),
+                           it.get("unidad"), it.get("precio"), it.get("total"), f.cdc])
+        wd.auto_filter.ref = wd.dimensions
+
+        wf = hoja("Facturas", ["Nro. Factura", "Fecha", "Cliente", "Total", "CDC"], [18, 20, 34, 14, 48])
+        for f in suyas:
+            wf.append([f.numero, f.fecha, f.cliente, f.total, f.cdc])
+
+        destino = nombre_por_tienda(ruta, t)
+        os.makedirs(os.path.dirname(os.path.abspath(destino)), exist_ok=True)
+        wb.save(destino)
+        rutas[t] = destino
+    return rutas
 
 
 def resumen(resultados: list[Resultado], tiendas: list[str]) -> dict[str, int]:
@@ -981,7 +1189,18 @@ def _palabras_cab(c: str) -> list[str]:
     return re.findall(r"[A-Z0-9]+", _norm(c))
 
 
+def columnas_de_codigo(cab: list[str]) -> list[int]:
+    """Todas las columnas que pueden ser el código de producto, la más probable primero."""
+    return _columnas_producto(cab)[0]
+
+
 def columnas_de_producto(cab: list[str]) -> tuple[int | None, int | None]:
+    """(columna del código de producto, columna de la descripción) más probables; None si no hay."""
+    cod, desc = _columnas_producto(cab)
+    return (cod[0] if cod else None), (desc[0] if desc else None)
+
+
+def _columnas_producto(cab: list[str]) -> tuple[list[int], list[int]]:
     """(columna del código de producto, columna de la descripción) de una tabla de ventas.
 
     Compara sin acentos y por palabras, y descarta columnas que son de otra
@@ -1000,7 +1219,7 @@ def columnas_de_producto(cab: list[str]) -> tuple[int | None, int | None]:
             puntos += 2
         if any(x in _CALIFICA for x in w):
             puntos -= 2  # Cod. Familia, Cod. Marca…
-        if any(x.startswith("BARR") or x in ("EAN", "GTIN") for x in w):
+        if any("BARR" in x or x in ("EAN", "GTIN") for x in w):
             puntos -= 1  # código de barras: sirve, pero mejor el código interno
         return max(puntos, 0)
 
@@ -1021,12 +1240,11 @@ def columnas_de_producto(cab: list[str]) -> tuple[int | None, int | None]:
             puntos -= 2  # Descripción Familia, Descrip. Unidad Medida…
         return max(puntos, 0)
 
-    def mejor(f):
-        puntos = [(f(c), -i, i) for i, c in enumerate(cab) if c]
-        puntos = [x for x in puntos if x[0] > 0]
-        return max(puntos)[2] if puntos else None
+    def orden(f):
+        puntos = [(-f(c), i) for i, c in enumerate(cab) if c]
+        return [i for p, i in sorted(puntos) if p < 0]
 
-    return mejor(p_codigo), mejor(p_desc)
+    return orden(p_codigo), orden(p_desc)
 
 
 def leer_entrenamiento(ruta: str, info: dict | None = None) -> list[list[dict]]:
@@ -1140,19 +1358,27 @@ def clasificar_con_modelo(facturas: list[FacturaT], cfg: ConfigTiendas, modelo: 
             continue
         if modelo is None or not r.factura.items:
             r.revisar = True
-            r.motivo = r.motivo if modelo else "Sin modelo entrenado"
             if not r.factura.items:
                 r.motivo = "La factura no tiene productos"
+            elif modelo is None and not productos:
+                r.motivo = "Sin modelo entrenado"
             out.append(r)
             continue
         mejor, auto, d = modelo.decidir(r.factura.items, umbral)
         probs, motivo = d["probs"], d["motivo"]
-        r.probabilidades, r.sugerida, r.seguridad = probs, mejor, probs[mejor]
+        if r.motivo and r.motivo != "Ninguna regla cumplió":
+            motivo = f"{r.motivo}; {motivo}"
+        if r.base == "mezcla":
+            auto = False  # las bases dicen que hay productos de las dos: lo decide la persona
+        elif r.base == "sugiere" and mejor != r.sugerida:
+            # la base apunta a una tienda y lo aprendido a otra: se pregunta, sugiriendo la de la base
+            auto, mejor = False, r.sugerida
+        r.probabilidades, r.sugerida, r.seguridad = probs, mejor, probs.get(mejor)
         if auto:
             r.tienda, r.motivo = mejor, f"Aprendido ({probs[mejor]:.0%}): {motivo}"
         else:
             r.tienda, r.revisar = SIN_DETERMINAR, True
-            r.motivo = f"Dudosa ({probs[mejor]:.0%} {mejor}): {motivo}"
+            r.motivo = f"Dudosa ({probs.get(mejor, 0):.0%} {mejor}): {motivo}"
         out.append(r)
     return out
 

@@ -312,7 +312,7 @@ def test_base_de_productos_elige_hoja():
     assert "Sucursal" in tienda.columnas_productos(p, "Stock por sucursal")
     cfg = ConfigTiendas(tiendas=[NY, PF], productos_ruta=p, productos_hoja="Productos", productos_col_codigo="Código",
                         productos_col_tienda="Tienda", productos_mapa={"PERFORMANCE": PF})
-    assert tienda.cargar_productos(cfg) == {"P100": {PF}}
+    assert tienda._cargar_base_unica(cfg) == {"P100": {PF}}
 
 
 def test_excel_del_comprobador_no_sirve_para_aprender():

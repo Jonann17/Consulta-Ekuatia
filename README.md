@@ -32,6 +32,10 @@ La primera vez, Selenium descarga el driver del navegador, así que necesita int
 
 ### Comprobador de tienda (NY Store / New York Performance)
 Separa por tienda las facturas de un período (por ejemplo las recuperadas después del hackeo), aunque todas se hayan emitido desde la misma caja, para hacer la salida de inventario de cada tienda.
+Hay dos formas de que distinga las tiendas, y se pueden usar juntas:
+- **Bases de productos (si tienes una por tienda):** en la pestaña *Bases de productos* agrega el archivo de cada tienda (.xlsx o .csv con la columna de código). Si una sola tienda tiene todos los productos de la factura, va a esa tienda. Si los tienen las dos, si hay productos de una y de otra, o si alguno no está en ninguna base, no se decide solo con la base: usa lo aprendido o te pregunta. Al final dice cuántos de los productos vendidos encontró en las bases.
+- **Aprender con este mes**, como se explica abajo.
+
 1. **Aprender con este mes:** genera con el proceso automático un Excel con las facturas de este mes de cada tienda. También sirve un reporte de ventas por tienda con la columna de código. Agrégalos a cada tienda y toca *Aprender*. El robot aprende qué productos vende cada tienda y, para productos nuevos, qué tipo de artículo por las palabras de la descripción (por ejemplo «DEPORTIVO» o «RUNNING» en Performance). Además hace una prueba con 1 de cada 5 facturas de cada tienda, que no usa para aprender: dice cuánto acierta en cada tienda y cuántas asignaría solo a la tienda equivocada. Si son muchas, avisa: conviene agregar más facturas o subir la seguridad mínima.
 2. **Separar por tienda:** elige el Excel del período a separar. Cada factura recibe una tienda y un **% de seguridad**.
 3. **Revisión manual:** al final se abre una ventana con las facturas dudosas. Ahí eliges la tienda de cada una y, si quieres, el robot aprende también de tus decisiones (cuando el Excel quedó guardado, y cada factura una sola vez). El robot pregunta cuando:
@@ -40,10 +44,11 @@ Separa por tienda las facturas de un período (por ejemplo las recuperadas despu
    - los productos apuntan a una tienda pero la otra vende mucho más;
    - la factura tiene productos nunca vistos y lo conocido no alcanza por sí solo.
 4. **Resultado:** un Excel con las hojas *Resumen*, *Salida NY Store* y *Salida New York Performance* (cantidad por producto, para el RPA de salida de inventario), *Facturas* (tienda, seguridad y motivo de cada una), *Detalle* y *Revisar a mano*.
+5. **Un Excel por tienda para el RPA:** en la misma carpeta quedan `<resultado> - NY Store.xlsx` y `<resultado> - New York Performance.xlsx`. La primera hoja, *Salida*, tiene una fila por producto: Código, Descripción, Cantidad, Unidad y Facturas. También traen *Detalle* (cada producto de cada factura) y *Facturas*. Se suma solo lo que tiene exactamente el mismo código y unidad. Las facturas sin decidir no están en ninguno de los dos.
 
 Las notas de crédito y otros documentos que no son facturas no se cuentan como salida ni se preguntan.
 
-**Límite a tener en cuenta:** si las dos tiendas venden muchos de los mismos productos, una factura con solo esos productos no se puede distinguir. El robot la pregunta. Igual, si una tienda vende mucho más que la otra, algunas facturas de la tienda chica pueden quedar en la grande. La prueba de *Aprender* muestra cuántas. Como opciones, hay **reglas** («campo + condición → tienda», que mandan sobre lo aprendido) y una **base de productos** con una columna de tienda.
+**Límite a tener en cuenta:** si las dos tiendas venden muchos de los mismos productos, una factura con solo esos productos no se puede distinguir. El robot la pregunta. Igual, si una tienda vende mucho más que la otra, algunas facturas de la tienda chica pueden quedar en la grande. La prueba de *Aprender* muestra cuántas. Como opciones, hay **reglas** («campo + condición → tienda», que mandan sobre lo aprendido) y las **bases de productos**, que también pueden ser un solo archivo con una columna de tienda.
 El aprendizaje y la configuración se guardan en `%APPDATA%\ConsultaEkuatia`.
 
 ### En las dos ventanas de consulta

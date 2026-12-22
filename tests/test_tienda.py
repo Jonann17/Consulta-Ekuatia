@@ -101,7 +101,7 @@ def test_todo():
     esperado = ["Tienda 1", "Tienda 1", "Tienda 2", "Tienda 2", "Tienda 1", "Tienda 2", "Tienda 2", T.SIN_DETERMINAR]
     for c, t in zip(cdcs, esperado):
         assert res[c].tienda == t, (c, res[c].tienda, res[c].motivo)
-    assert res[cdcs[6]].motivo.startswith("Productos")
+    assert res[cdcs[6]].motivo.startswith("Base de productos")
     assert res[cdcs[4]].tienda == "Tienda 1"  # código 0001002 == 1002
 
     # --- reglas sueltas
@@ -122,9 +122,9 @@ def test_todo():
     wb = load_workbook(salida)
     assert wb.sheetnames == ["Resumen", "Salida Tienda 1", "Salida Tienda 2", "Facturas", "Detalle", "Revisar a mano"]
     s1 = {r[0]: r for r in wb["Salida Tienda 1"].iter_rows(min_row=2, values_only=True)}
-    # arroz 2+5 (la nota de crédito NO cuenta); aceite 1 + 4 (0001002 es el mismo código que 1002)
-    assert s1["1001"][3] == 7 and s1["1002"][3] == 5 and "0001002" not in s1, s1
-    assert s1["1002"][4] == 2 and s1["1001"][5] == "001-001-0000001, 001-001-0000002"
+    # arroz 2+5 (la nota de crédito NO cuenta); aceite 1 y 4 aparte (0001002 y 1002: códigos escritos distinto no se suman)
+    assert s1["1001"][3] == 7 and s1["1002"][3] == 1 and s1["0001002"][3] == 4, s1
+    assert s1["1002"][4] == 1 and s1["1001"][5] == "001-001-0000001, 001-001-0000002"
     resu = {r[0]: r for r in wb["Resumen"].iter_rows(min_row=2, values_only=True)}
     assert resu["Tienda 1"][1] == 3 and resu["Tienda 1"][4] == 1 and resu[T.SIN_DETERMINAR][1] == 1
 
