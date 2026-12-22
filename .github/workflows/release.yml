@@ -54,6 +54,7 @@ jobs:
           python tests/test_modelo.py
           python tests/test_revision.py
           python tests/test_bases.py
+          python tests/test_barras.py
 
       - name: Compilar .exe
         run: python -m PyInstaller --noconfirm --onefile --windowed --name ConsultaEkuatia --collect-all selenium app.py

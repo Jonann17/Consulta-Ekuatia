@@ -228,6 +228,7 @@ def leer_reporte(ruta: str, info: dict | None = None) -> list[FacturaT]:
                 "codigo": codigo, "descripcion": desc, "cantidad": v(fila, "Cantidad", None),
                 "unidad": v(fila, "Unidad"), "precio": v(fila, "Precio Unitario", None),
                 "total": v(fila, "Total Ítem", None),
+                "gtin": str(v(fila, "Código de Barras")), "info": str(v(fila, "Info Ítem")),
             })
 
     if "Campos" in wb.sheetnames:
@@ -411,6 +412,148 @@ def valores_columna(ruta: str, columna: str, limite: int = 200, hoja: str = "") 
     return list(vistos)
 
 
+# --------------------------------------------- stock de Sisplan (códigos de barras)
+# En «Relatório de Estoque de Produto» cada fila es un talle/color de un producto, con hasta
+# tres códigos de barras. Orden = preferencia: BARRA28 es el que casi todas las filas tienen.
+_BARRAS = ("BARRA28", "BARRACLI", "BARRA")
+_SIN_TALLE = ("", "U", "UN", "UNI", "UNICO", "UNICA")
+
+
+def _clave_barra(x) -> str:
+    """Código de barras comparable: a diferencia del de producto, los ceros a la izquierda cuentan."""
+    if isinstance(x, float) and x.is_integer():
+        x = int(x)
+    return _norm(x).strip("'\"=")
+
+
+def _talle(x) -> str:
+    """8/5, 8.5, 8,5 y 8 1/2 son el mismo talle; 7 1/4 queda junto («7+1/4») para no confundirlo con 7."""
+    t = re.sub(r"(?<=\d)[ -]([1357]/[248])(?![\d/])", r"+\1", _norm(x)).replace("+1/2", "/5")
+    return re.sub(r"(?<=\d)[.,](?=\d)", "/", t)
+
+
+@dataclass
+class Variante:
+    """Un talle y color de un producto."""
+    codigo: str
+    descripcion: str
+    color: str
+    talle: str
+    barras: dict[str, str] = field(default_factory=dict)  # columna -> código de barras
+
+    @property
+    def clave(self):
+        return _norm(self.codigo), _norm(self.color), _talle(self.talle)
+
+
+class Catalogo:
+    """Stock de una tienda: de lo que dice la factura al código de barras del talle vendido."""
+
+    def __init__(self, variantes: list[Variante]):
+        unicas: dict[tuple, Variante] = {}
+        self.duenos: dict[tuple[str, str], set] = {}  # (columna, código de barras) -> variantes que lo usan
+        for v in variantes:
+            actual = unicas.setdefault(v.clave, v)
+            for c, b in v.barras.items():
+                actual.barras.setdefault(c, b)
+                self.duenos.setdefault((c, _clave_barra(b)), set()).add(v.clave)
+        self.variantes = unicas
+        self.por_producto: dict[str, list[Variante]] = {}
+        for v in unicas.values():
+            self.por_producto.setdefault(_clave_codigo(v.codigo), []).append(v)
+
+    def barra(self, v: Variante) -> str:
+        """El código de barras para cargar: uno que sea solo de ese talle y color (algunos se repiten)."""
+        for c in _BARRAS:
+            b = v.barras.get(c)
+            if b and len(self.duenos[(c, _clave_barra(b))]) == 1:
+                return b
+        return ""
+
+    def buscar(self, item: dict) -> tuple[Variante | None, str, list[Variante]]:
+        """(talle vendido o None, por qué, talles posibles). Nunca adivina el talle."""
+        codigo, gtin = item.get("codigo"), item.get("gtin")
+        posibles = self.por_producto.get(_clave_codigo(codigo), [])
+        # 1) la factura trae el código de barras
+        for x in (gtin, codigo):
+            b = _clave_barra(x)
+            claves = set().union(*(self.duenos.get((c, b), set()) for c in _BARRAS)) if b else set()
+            if x is codigo and posibles:
+                break  # es un código de producto, no de barras
+            if len(claves) == 1:
+                return self.variantes[next(iter(claves))], "código de barras en la factura", []
+            if claves:
+                return None, "ese código de barras es de varios talles", [self.variantes[k] for k in sorted(claves)]
+        if not posibles:
+            return None, "el producto no está en el stock de esta tienda", []
+        if len(posibles) == 1 and _talle(posibles[0].talle) in _SIN_TALLE:
+            return posibles[0], "producto de talle único", []
+        # 2) la factura trae el talle en la descripción
+        hallados = self._por_talle(item, posibles)
+        if len(hallados) == 1:
+            return hallados[0], "talle en la descripción", []
+        # Aunque quede un solo talle en stock no alcanza: el vendido puede ser otro que ya se agotó
+        return None, ("coincide con varios talles o colores" if hallados else
+                      "la factura no dice el talle, o ese talle no está en el stock"), hallados or posibles
+
+    @staticmethod
+    def _por_talle(item: dict, posibles: list[Variante]) -> list[Variante]:
+        texto = _talle(f"{item.get('descripcion') or ''} | {item.get('info') or ''}")
+        m = re.search(r"\b(?:TALLE|TALLA|TAMANHO|TAM)\b[\s.:#-]*([A-Z0-9/+]+)", texto)
+        if m:
+            fichas = {m.group(1)}
+        else:
+            # sin la palabra «talle» solo sirve lo que la factura agrega a la descripción del
+            # producto: una M suelta en la descripción suele ser «masculino»
+            base = next((b for v in posibles if (b := _talle(v.descripcion)) and b in texto), "")
+            if not base:
+                return []
+            fichas = set(re.findall(r"[A-Z0-9/+]+", texto.replace(base, " ", 1)))
+        hallados = [v for v in posibles if _talle(v.talle) in fichas]
+        if len(hallados) > 1:
+            por_color = [v for v in hallados if _norm(v.color) and _norm(v.color) in texto]
+            hallados = por_color or hallados
+        return hallados
+
+
+def leer_catalogo(ruta: str) -> list[Variante]:
+    """Talles y códigos de barras de un reporte de stock de Sisplan; [] si el archivo no es de ese tipo."""
+    cab, filas = _leer_tabla(ruta, elegir="ventas")
+    col = {_norm(c): i for i, c in reversed(list(enumerate(cab)))}
+    barras = [c for c in _BARRAS if c in col]
+    if "CODIGO" not in col or "TAM" not in col or not barras:
+        return []
+
+    def v(f, nombre):
+        i = col.get(nombre)
+        x = f[i] if i is not None and i < len(f) and f[i] is not None else ""
+        return str(int(x) if isinstance(x, float) and x.is_integer() else x).strip()
+
+    return [Variante(v(f, "CODIGO"), v(f, "DESC_PRODUTO"), v(f, "DESCCOR") or v(f, "COR"), v(f, "TAM"),
+                     {c: b for c in barras if (b := v(f, c))}) for f in filas if v(f, "CODIGO")]
+
+
+def cargar_catalogos(cfg: ConfigTiendas) -> dict[str, Catalogo]:
+    """{tienda: Catalogo} de las bases que traen talle y código de barras."""
+    res = {}
+    for t, rutas in cfg.productos_por_tienda.items():
+        variantes = [v for r in rutas for v in leer_catalogo(r)]
+        if variantes:
+            res[t] = Catalogo(variantes)
+    return res
+
+
+def _agregar_barras(res: dict[str, set[str]], catalogos: dict[str, Catalogo]):
+    """Permite reconocer la tienda cuando la factura trae el código de barras en vez del de producto."""
+    productos: dict[str, set[str]] = {}
+    for cat in catalogos.values():
+        for (_, b), claves in cat.duenos.items():
+            productos.setdefault(_clave_codigo(b), set()).update(_clave_codigo(k[0]) for k in claves)
+    nuevos = {b: res[next(iter(ps))] for b, ps in productos.items()
+              if len(ps) == 1 and b not in res and next(iter(ps)) in res}
+    res.update(nuevos)
+
+
 def codigos_vendidos(facturas: list[FacturaT]) -> set[str]:
     return {c for f in facturas if f.es_factura for it in f.items if (c := _clave_codigo(it.get("codigo")))}
 
@@ -472,6 +615,7 @@ def cargar_productos(cfg: ConfigTiendas, vendidos: set[str] | None = None) -> di
     if cfg.productos_ruta:
         for c, ts in _cargar_base_unica(cfg).items():
             res.setdefault(c, set()).update(ts)
+    _agregar_barras(res, cargar_catalogos(cfg))
     # sin la base de una tienda, todo lo que venden las dos iría a la otra por error
     vacias = [t for t in cfg.tiendas if not any(t in ts for ts in res.values())]
     if vacias:
@@ -860,11 +1004,15 @@ def nombre_por_tienda(ruta: str, tienda: str) -> str:
     return str(p.with_name(f"{p.stem} - {limpio}.xlsx"))
 
 
-def escribir_por_tienda(resultados: list[Resultado], ruta: str, tiendas: list[str]) -> dict[str, str]:
+def escribir_por_tienda(resultados: list[Resultado], ruta: str, tiendas: list[str],
+                        catalogos: dict[str, Catalogo] | None = None, info: dict | None = None) -> dict[str, str]:
     """Un Excel por tienda para el RPA de salida de inventario. Devuelve {tienda: ruta}.
 
     Hojas: «Salida» (una fila por producto con la cantidad total a descontar),
-    «Detalle» (una fila por producto de cada factura) y «Facturas». Solo
+    «Detalle» (una fila por producto de cada factura) y «Facturas». Si la base de
+    la tienda trae códigos de barras, también «Código de barras» (una fila por
+    talle, para cargar escaneando) y «Falta talle» (lo que hay que cargar a mano);
+    entre las dos suman lo mismo que «Salida». info: {tienda: (unidades con código, sin código)}. Solo
     facturas ya asignadas a esa tienda: ni notas de crédito ni las sin decidir.
     """
     from openpyxl import Workbook
@@ -899,6 +1047,39 @@ def escribir_por_tienda(resultados: list[Resultado], ruta: str, tiendas: list[st
                 g["facts"].add(f.cdc)
         for g in sorted(agrupado.values(), key=lambda g: str(g["codigo"])):
             ws.append([g["codigo"], g["desc"], g["cant"], g["unidad"], len(g["facts"])])
+
+        cat = (catalogos or {}).get(t)
+        if cat:
+            con: dict[tuple, dict] = {}
+            falta: dict[tuple, dict] = {}
+            for f in suyas:
+                for it in f.items:
+                    var, motivo, posibles = cat.buscar(it)
+                    barra = cat.barra(var) if var else ""
+                    if var and not barra:
+                        motivo, posibles = "ese talle no tiene un código de barras propio", [var]
+                    if barra:
+                        g = con.setdefault(var.clave, {"var": var, "barra": barra, "cant": 0, "nros": {}})
+                    else:
+                        g = falta.setdefault(_clave_salida(it) + (_norm(it.get("descripcion")), motivo), {
+                            "it": it, "motivo": motivo, "posibles": posibles, "cant": 0, "nros": {}})
+                    g["cant"] += _num(it.get("cantidad")) or 0
+                    g["nros"][f.numero] = None
+            wb_ = hoja("Código de barras", ["Código de barras", "Cantidad", "Código", "Descripción", "Talle", "Color",
+                                            *_BARRAS, "Nros. de factura"], [20, 10, 20, 46, 9, 14, 18, 18, 18, 50])
+            for g in sorted(con.values(), key=lambda g: g["var"].clave):
+                v = g["var"]
+                wb_.append([g["barra"], g["cant"], v.codigo, v.descripcion, v.talle, v.color,
+                            *(v.barras.get(c) for c in _BARRAS), ", ".join(g["nros"])[:32000]])
+            if falta:
+                wt = hoja("Falta talle", ["Código", "Descripción", "Cantidad", "Motivo", "Talles en stock",
+                                          "Nros. de factura"], [20, 46, 10, 50, 70, 50])
+                for g in sorted(falta.values(), key=lambda g: str(g["it"].get("codigo"))):
+                    ops = "; ".join(f"{v.talle} {v.color}: {cat.barra(v) or 'sin código propio'}" for v in g["posibles"])
+                    wt.append([g["it"].get("codigo"), g["it"].get("descripcion"), g["cant"], g["motivo"],
+                               ops[:32000], ", ".join(g["nros"])[:32000]])
+            if info is not None:
+                info[t] = (sum(g["cant"] for g in con.values()), sum(g["cant"] for g in falta.values()))
 
         wd = hoja("Detalle", ["Nro. Factura", "Fecha", "Código", "Descripción", "Cantidad", "Unidad",
                               "Precio Unitario", "Total Ítem", "CDC"], [18, 20, 18, 46, 12, 10, 14, 14, 48])

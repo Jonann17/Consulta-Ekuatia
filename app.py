@@ -1244,7 +1244,8 @@ class VentanaTiendas(QMainWindow):
                 productos = (tienda.cargar_productos(cfg, tienda.codigos_vendidos(facturas))
                              if cfg.usar_productos else None)
                 cob = tienda.cobertura(facturas, productos, cfg.tiendas) if productos is not None else None
-                datos = (n, tienda.clasificar_con_modelo(facturas, cfg, modelo, productos), cob)
+                catalogos = tienda.cargar_catalogos(cfg) if cfg.usar_productos else {}
+                datos = (n, tienda.clasificar_con_modelo(facturas, cfg, modelo, productos), cob, catalogos)
                 senal = self.senales.clasificado
             except Exception as e:  # noqa: BLE001
                 datos, senal = (n, str(e)), self.senales.error
@@ -1257,7 +1258,7 @@ class VentanaTiendas(QMainWindow):
         self.hilo.start()
 
     def _revisar(self, datos):
-        n, resultados, cobertura = datos
+        n, resultados, cobertura, catalogos = datos
         if n != self.corrida:
             return  # corrida vieja (la ventana se cerró o se empezó otra)
         flojas = [t for t, k in cobertura["por_tienda"].items() if k < 0.05 * cobertura["total"]] if cobertura else []
@@ -1297,9 +1298,10 @@ class VentanaTiendas(QMainWindow):
             try:
                 tienda.verificar_escribibles([salida] + [tienda.nombre_por_tienda(salida, t) for t in tiendas])
                 tienda.escribir_salida(resultados, salida, tiendas)
-                por_tienda = tienda.escribir_por_tienda(resultados, salida, tiendas)
+                barras: dict = {}
+                por_tienda = tienda.escribir_por_tienda(resultados, salida, tiendas, catalogos, barras)
                 datos = (n, (tienda.resumen(resultados, tiendas), len(dudosas), manuales, resultados, decisiones,
-                             por_tienda, cobertura))
+                             por_tienda, cobertura, barras))
                 senal = self.senales.listo
             except Exception as e:  # noqa: BLE001
                 datos, senal = (n, str(e)), self.senales.error
@@ -1312,7 +1314,7 @@ class VentanaTiendas(QMainWindow):
         self.hilo.start()
 
     def _listo(self, datos):
-        n, (cuenta, dudosas, manuales, resultados, decisiones, por_tienda, cobertura) = datos
+        n, (cuenta, dudosas, manuales, resultados, decisiones, por_tienda, cobertura, barras) = datos
         if n != self.corrida:
             return
         # Se aprende recién cuando el Excel quedó guardado (cada CDC una sola vez).
@@ -1333,6 +1335,11 @@ class VentanaTiendas(QMainWindow):
         self.estado.setText(f"Terminado. {partes}")
         texto = f"Listo.\n\n{partes}\n\nUn Excel por tienda para el RPA:\n"
         texto += "\n".join(f"• {t}: {os.path.basename(r)}" for t, r in por_tienda.items())
+        if barras:
+            texto += "\n\nCon código de barras:\n" + "\n".join(
+                f"• {t}: {con:g} de {con + sin:g} unidades" for t, (con, sin) in barras.items())
+            if any(sin for _, sin in barras.values()):
+                texto += "\nEl resto está en la hoja «Falta talle» de cada archivo, para cargar a mano."
         if dudosas:
             texto += f"\n\nEl robot dudó en {dudosas} factura(s); decidiste {manuales}."
         if cuenta.get(tienda.SIN_DETERMINAR):

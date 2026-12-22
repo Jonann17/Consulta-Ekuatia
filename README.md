@@ -45,6 +45,7 @@ Hay dos formas de que distinga las tiendas, y se pueden usar juntas:
    - la factura tiene productos nunca vistos y lo conocido no alcanza por sí solo.
 4. **Resultado:** un Excel con las hojas *Resumen*, *Salida NY Store* y *Salida New York Performance* (cantidad por producto, para el RPA de salida de inventario), *Facturas* (tienda, seguridad y motivo de cada una), *Detalle* y *Revisar a mano*.
 5. **Un Excel por tienda para el RPA:** en la misma carpeta quedan `<resultado> - NY Store.xlsx` y `<resultado> - New York Performance.xlsx`. La primera hoja, *Salida*, tiene una fila por producto: Código, Descripción, Cantidad, Unidad y Facturas. También traen *Detalle* (cada producto de cada factura) y *Facturas*. Se suma solo lo que tiene exactamente el mismo código y unidad. Las facturas sin decidir no están en ninguno de los dos.
+6. **Códigos de barras:** si las bases son el *Relatório de Estoque de Produto* de Sisplan (columnas CODIGO, TAM y BARRA28 / BARRACLI / BARRA), cada Excel trae además la hoja *Código de barras*, con una fila por talle para cargar la salida escaneando. El código de barras cambia con cada talle: el robot lo toma del código de barras o del talle que diga la factura, y nunca adivina. Lo que no puede saber queda en *Falta talle*, con los talles en stock y sus códigos.
 
 Las notas de crédito y otros documentos que no son facturas no se cuentan como salida ni se preguntan.
 
