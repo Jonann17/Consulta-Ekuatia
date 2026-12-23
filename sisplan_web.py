@@ -345,15 +345,16 @@ var tablaItems = function () {
 
 JS_CAMPO = _JS + "return campo(arguments[0], arguments[1]);"
 
-# La lupa: lo primero que se puede tocar a la derecha del campo, en su misma línea. Se ubica por
-# posición porque puede ser un botón, un enlace o un ícono. Lo que parece el tacho se descarta.
+# La lupa: en Sisplan es <button id="btnTipoSaida" class="btn bg-danger">, o sea «btn» + el nombre del
+# campo. Si ese id no está, lo primero que se puede tocar a la derecha del campo, en su misma línea.
+# Lo que parece el tacho se descarta; «danger» no sirve para eso, porque la lupa también lo lleva.
 JS_LUPA = _JS + r"""
 var c = campo(arguments[0], arguments[1]);
 if (!c) return null;
 c.scrollIntoView({ block: 'center' });
 var r = c.getBoundingClientRect(), medio = r.top + r.height / 2;
 var firma = function (e) { return (e.outerHTML || '').slice(0, 600); };
-var tacho = /trash|lixeira|lixo|delete|remove|limpar|clear|danger|excluir/i, lupa = /search|lupa|pesquis|magnif|buscar/i;
+var tacho = /trash|lixeira|lixo|delete|remove|limpar|clear|excluir/i, lupa = /search|lupa|pesquis|magnif|buscar/i;
 var limite = Math.min.apply(null, [Infinity].concat(todos(EDIT).filter(function (x) { return x !== c && visible(x); })
     .map(function (x) { return x.getBoundingClientRect(); })
     .filter(function (q) { return q.left > r.left + 5 && Math.abs(q.top + q.height / 2 - medio) < 15; })
@@ -363,7 +364,8 @@ var cs = todos('button, a, [role=button], [onclick], .input-group-text, .btn, sp
     return visible(e) && !e.contains(c) && q.width >= 8 && q.width <= 70 && q.height >= 8 && q.height <= 70 &&
         Math.abs(q.top + q.height / 2 - medio) < 15 && q.left > r.left + r.width / 2 && q.right <= limite && !tacho.test(firma(e));
 }).sort(function (a, b) { return a.getBoundingClientRect().left - b.getBoundingClientRect().left; });
-return cs.filter(function (e) { return lupa.test(firma(e)); })[0] || cs[0] || null;
+var id = 'BTN' + norm(arguments[0]).replace(/ /g, '');
+return cs.filter(function (e) { return norm(e.id) === id; })[0] || cs.filter(function (e) { return lupa.test(firma(e)); })[0] || cs[0] || null;
 """
 
 # En la ventana «Pesquisa de…»: [celda con el código, botón Selecionar].
@@ -408,7 +410,7 @@ return todos('*').filter(function (e) {
     return visible(e) && (norm(e.textContent) === r || norm(e.placeholder) === r); }).pop() || null;
 """
 
-JS_FECHA = r"""
+JS_VALOR = r"""
 var e = arguments[0];
 Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(e, arguments[1]);
 e.dispatchEvent(new Event('input', { bubbles: true }));
@@ -489,13 +491,18 @@ class SalidaManual:
             time.sleep(0.2)
 
     def _clic(self, el):
-        from selenium.common.exceptions import WebDriverException
-
-        self.d.execute_script("arguments[0].scrollIntoView({block: 'center'})", el)
-        try:
-            el.click()
-        except WebDriverException:
-            self.d.execute_script("arguments[0].click()", el)
+        """Clic sobre el elemento mismo, no en un punto de la pantalla: Sisplan usa zoom y el punto
+        calculado puede caer en otro lado (por ejemplo, en el tacho)."""
+        self.d.execute_script("""
+            var e = arguments[0], ev = function (T, n) {
+                e.dispatchEvent(new T(n, { bubbles: true, cancelable: true, view: window, button: 0 })); };
+            e.scrollIntoView({ block: 'center' });
+            ev(PointerEvent, 'pointerdown'); ev(MouseEvent, 'mousedown');
+            var f = e.closest('input, textarea, button, a, [tabindex]');
+            if (f) f.focus({ preventScroll: true });
+            ev(PointerEvent, 'pointerup'); ev(MouseEvent, 'mouseup');
+            if (e.click) e.click(); else ev(MouseEvent, 'click');
+        """, el)
 
     def _campo(self, rotulo: str, ayuda: str = ""):
         el = self._esperar(lambda: self._buscar(JS_CAMPO, rotulo, ayuda or rotulo))
@@ -506,17 +513,34 @@ class SalidaManual:
     def _valor(self, rotulo: str, ayuda: str = "") -> str:
         return (self._campo(rotulo, ayuda).get_property("value") or "").strip()
 
-    def _escribir(self, rotulo: str, texto: str, ayuda: str = ""):
+    def _escribir(self, rotulo: str, texto: str, ayuda: str = "", numero: bool = False):
+        from selenium.common.exceptions import WebDriverException
         from selenium.webdriver.common.keys import Keys
 
         el = self._campo(rotulo, ayuda)
-        self._clic(el)
-        el.send_keys(Keys.CONTROL, "a")
-        el.send_keys(Keys.DELETE)
-        el.send_keys(texto)
-        if (el.get_property("value") or "").strip() != texto:
+        quedo = lambda: self._igual(el.get_property("value"), texto, numero)  # noqa: E731
+        try:
+            self._clic(el)
+            self.d.execute_script("arguments[0].select()", el)
+            el.send_keys(Keys.DELETE)
+            el.send_keys(texto)
+        except WebDriverException:
+            if self.cerrado():
+                raise Detenido("Se cerró el navegador.") from None
+        if not self._esperar(quedo, 1):
+            self.d.execute_script(JS_VALOR, el, texto)  # el campo no tomó el teclado
+        if not self._esperar(quedo, 1) and (self.preguntar(
+                f"No pude escribir «{texto}» en «{rotulo}» (quedó «{el.get_property('value')}»).\n\nEscríbelo tú en Sisplan, "
+                "sin presionar Enter, y toca «Ya lo escribí».", ["Ya lo escribí", "Detener"]) != 0 or not quedo()):
             raise Detenido(f"Sisplan no aceptó «{texto}» en «{rotulo}» (quedó «{el.get_property('value')}»).")
         return el
+
+    @staticmethod
+    def _igual(valor, texto: str, numero: bool = False) -> bool:
+        valor = str(valor or "").strip()
+        if numero and re.fullmatch(r"\d+([.,]0+)?", valor):  # la cantidad puede quedar como «2,00»
+            return int(re.split(r"[.,]", valor)[0]) == int(texto)
+        return valor == texto
 
     # ------------------------------------------------------------- sesión
     def abrir_login(self):
@@ -589,7 +613,7 @@ class SalidaManual:
         fecha = c.fecha.isoformat()
         el = self._campo("Data movimento")
         if el.get_property("value") != fecha:
-            self.d.execute_script(JS_FECHA, el, fecha)
+            self.d.execute_script(JS_VALOR, el, fecha)
             if self._campo("Data movimento").get_property("value") != fecha:
                 raise Detenido("Sisplan no aceptó la fecha del movimiento.")
         self._elegir("Funcionário", c.funcionario, "GERAL" if c.funcionario == FUNCIONARIO else "")
@@ -644,9 +668,9 @@ class SalidaManual:
             self._decidir_aviso_previo()
         self.cabecera(c)
         antes = self.lista()
-        self._escribir("Quantidade", str(f.cantidad))  # la cantidad va antes que el código de barras
+        self._escribir("Quantidade", str(f.cantidad), numero=True)  # la cantidad va antes que el código de barras
         el = self._escribir("Código de barras", f.barra, "Barra")
-        if self._valor("Quantidade") != str(f.cantidad):
+        if not self._igual(self._valor("Quantidade"), str(f.cantidad), True):
             raise Detenido("Sisplan cambió la cantidad antes de cargar el código de barras.")
         el = self._campo("Código de barras", "Barra")
         if self.con_boton:

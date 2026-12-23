@@ -147,7 +147,7 @@ def abrir_chrome():
     from selenium.webdriver.chrome.service import Service
 
     op = webdriver.ChromeOptions()
-    for a in ("--headless=new", "--no-sandbox", "--window-size=1400,1000"):
+    for a in ("--headless=new", "--no-sandbox", "--window-size=1000,800"):
         op.add_argument(a)
     if os.environ.get("CHROME_BIN"):
         op.binary_location = os.environ["CHROME_BIN"]
@@ -219,6 +219,8 @@ def test_navegador(grupo):
             assert r.cargar(fila("7801"), cab)[0] == "cargado" and not preguntas
             assert js(r, "eventos") == ["7801x1"]                      # ni el tacho, ni texto escrito en esos campos
             assert js(r, "$('tipo').value + $('deposito').value") == "[009] - VENDA LOJA ( SAIDA )[0002] - SALON 02"
+            r = sesion("mascara")
+            assert r.cargar(fila("7801", 1), cab)[0] == "cargado" and not preguntas
             r = sesion("suma")                                         # mismo código dos veces: Sisplan suma
             assert r.cargar(fila("7801", 1), cab)[0] == "cargado"
             assert r.cargar(fila("7801", 2), cab) == ("cargado", "se sumó a la fila que ya estaba") and not preguntas

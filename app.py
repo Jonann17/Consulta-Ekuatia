@@ -1619,6 +1619,11 @@ class VentanaSisplan(QMainWindow):
         h.addWidget(self.b_guarde)
         h.addWidget(self.b_descarte)
         h.addWidget(self.b_talles)
+        self.b_diag = QPushButton("Guardar diagnóstico")
+        self.b_diag.setToolTip("Guarda una captura y el HTML de la pantalla de Sisplan junto al Excel, para ajustar el robot. "
+                               "Puede tener datos de la empresa.")
+        self.b_diag.clicked.connect(self._guardar_diagnostico)
+        h.addWidget(self.b_diag)
         h.addStretch()
         lay.addLayout(h)
         self.barra = QProgressBar()
@@ -1730,6 +1735,7 @@ class VentanaSisplan(QMainWindow):
         n = sum(u not in firmes for d in self.dudas for u in d.unidades)
         self.b_talles.setText(f"Elegir talles dudosos ({n})…" if n else "Elegir talles dudosos…")
         self.b_talles.setEnabled(bool(n) and not ocupada)
+        self.b_diag.setEnabled(self.robot is not None and not ocupada)
 
     # ------------------------------------------------------------ proceso
     def _iniciar(self):
@@ -1822,6 +1828,15 @@ class VentanaSisplan(QMainWindow):
         except Exception:  # noqa: BLE001
             return ""
         return f"\n\nGuardé una captura de la pantalla para poder ajustar el robot en:\n{ruta}"
+
+    def _guardar_diagnostico(self):
+        try:
+            ruta = self.robot.diagnostico(os.path.dirname(self.excel.text()))
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, NOMBRE, "No pude guardar el diagnóstico: " + str(e).split("\n")[0][:300])
+            return
+        self.log.appendPlainText(f"Diagnóstico guardado en {ruta}")
+        QDesktopServices.openUrl(QUrl.fromLocalFile(ruta))
 
     def _pedir(self, texto, opciones) -> int:
         """Desde el hilo de trabajo: muestra la pregunta en la ventana y espera la respuesta."""
