@@ -1507,7 +1507,7 @@ class DialogoTalles(QDialog):
 class VentanaSisplan(QMainWindow):
     titulo = "Salida de inventario (Sisplan)"
     descripcion = ("RPA: carga en Sisplan Web la salida manual de una tienda, con la cantidad y el código de barras de cada "
-                   "talle. Tú inicias sesión y confirmas. El robot no guarda: al final revisas la lista y guardas tú.")
+                   "talle. Tú inicias sesión y confirmas. El robot no guarda: al final revisas la lista y tocas «Gravar».")
 
     def __init__(self, principal):
         super().__init__()
@@ -1564,7 +1564,7 @@ class VentanaSisplan(QMainWindow):
         f.addRow("Fecha del movimiento:", self.fecha)
         self.tipo = ComboSinRueda()
         for k, v in sisplan_web.TIPOS_SAIDA.items():
-            self.tipo.addItem(f"[{k}] - {v}", k)
+            self.tipo.addItem(v, k)
         f.addRow("Tipo de salida:", self.tipo)
         self.l_deposito = QLabel("—")
         f.addRow("Depósito:", self.l_deposito)
@@ -1574,16 +1574,18 @@ class VentanaSisplan(QMainWindow):
         self.maximo.setValue(1)
         self.maximo.setToolTip("Empieza con 1 fila para comprobar que todo sale bien. En 0 carga todas.")
         f.addRow("Cuántas filas cargar ahora:", self.maximo)
+        self.azar = QCheckBox("Si la factura no dice el talle, elegir uno al azar que tenga stock")
+        self.azar.setChecked(True)
+        self.azar.setToolTip("Quedan marcados como «talle estimado» en el registro y en el archivo «- carga.csv».\n"
+                             "El total por producto queda bien; el stock por talle puede no coincidir con el local.")
+        self.azar.toggled.connect(self._cambiar_azar)
+        f.addRow("", self.azar)
         fila = QWidget()
         h = QHBoxLayout(fila)
         h.setContentsMargins(0, 0, 0, 0)
         self.navegador = QComboBox()
         self.navegador.addItems(["Edge", "Chrome"])
-        self.envio = QComboBox()
-        self.envio.addItems(["Enter (como el lector)", "Botón +"])
         h.addWidget(self.navegador)
-        h.addWidget(QLabel("Enviar el código con:"))
-        h.addWidget(self.envio)
         h.addStretch()
         f.addRow("Navegador:", fila)
         lay.addWidget(self.g_datos)
@@ -1613,6 +1615,11 @@ class VentanaSisplan(QMainWindow):
         h.addWidget(self.b_guarde)
         h.addWidget(self.b_descarte)
         h.addWidget(self.b_talles)
+        self.b_diag = QPushButton("Guardar diagnóstico")
+        self.b_diag.setToolTip("Guarda una captura y el HTML de la pantalla de Sisplan junto al Excel, para ajustar el robot. "
+                               "Puede tener datos de la empresa.")
+        self.b_diag.clicked.connect(self._guardar_diagnostico)
+        h.addWidget(self.b_diag)
         h.addStretch()
         lay.addLayout(h)
         self.barra = QProgressBar()
@@ -1653,15 +1660,28 @@ class VentanaSisplan(QMainWindow):
             self._botones()
             return
         self.seguras, self.dudas, self.registro = filas, dudas, registro
-        self.filas = filas + registro.elegidas()
         self.excel.setText(ruta)
-        self.l_deposito.setText(f"[{deps[0]}] - {sisplan_web.DEPOSITOS[deps[0]]}")
+        self._aplicar_azar()
+        self.l_deposito.setText(sisplan_web.DEPOSITOS[deps[0]])
         self._resumen()
         self._botones()
         if registro.sin_confirmar():
             QMessageBox.warning(self, NOMBRE, f"La última vez quedaron {registro.sin_confirmar()} fila(s) cargadas en Sisplan "
                                               "sin confirmar. Fíjate en Sisplan si esa salida se guardó y toca el botón que "
                                               "corresponda en el paso 3.")
+
+    def _aplicar_azar(self):
+        if self.azar.isChecked():
+            self.registro.elegir_al_azar(self.dudas, self.seguras)
+        else:
+            self.registro.quitar_azar(self.dudas)
+        self.filas = self.seguras + self.registro.elegidas()
+
+    def _cambiar_azar(self):
+        if self.registro:
+            self._aplicar_azar()
+            self._resumen()
+            self._botones()
 
     def _pendientes(self) -> list:
         # las que Sisplan ya rechazó van al final
@@ -1673,8 +1693,10 @@ class VentanaSisplan(QMainWindow):
         p = self._pendientes()
         dudosas = sum(n for _, n in self.registro.sin_elegir(self.dudas))
         a_mano = sum(not d.opciones for d in self.dudas)
+        azar = sum(f.estimadas for f in self.filas)
         self.info.setText(f"{len(self.filas)} talles, {sum(f.cantidad for f in self.filas)} unidades · ya guardados: "
                           f"{guardadas} · faltan: {len(p)}." +
+                          (f" Talle estimado al azar: {azar} unidad(es)." if azar else "") +
                           (f" Dudosas: {dudosas} unidad(es) sin talle; las eliges al final." if dudosas else "") +
                           (f" {a_mano} producto(s) sin BARRACLI: a mano." if a_mano else ""))
 
@@ -1682,7 +1704,10 @@ class VentanaSisplan(QMainWindow):
         d = DialogoTalles(self, self.dudas, self.registro)
         if d.exec() != QDialog.DialogCode.Accepted:
             return
-        self.registro.elegir(self.dudas, d.eleccion())
+        antes, nueva = self.registro.eleccion(), d.eleccion()
+        # si la persona cambió el talle, deja de ser estimado
+        azar = {u for u in self.registro.al_azar() if nueva.get(u) == antes[u]}
+        self.registro.elegir(self.dudas, nueva, azar)
         self.filas = self.seguras + self.registro.elegidas()
         self._resumen()
         self._botones()
@@ -1706,6 +1731,7 @@ class VentanaSisplan(QMainWindow):
         n = sum(u not in firmes for d in self.dudas for u in d.unidades)
         self.b_talles.setText(f"Elegir talles dudosos ({n})…" if n else "Elegir talles dudosos…")
         self.b_talles.setEnabled(bool(n) and not ocupada)
+        self.b_diag.setEnabled(self.robot is not None and not ocupada)
 
     # ------------------------------------------------------------ proceso
     def _iniciar(self):
@@ -1741,11 +1767,11 @@ class VentanaSisplan(QMainWindow):
         self.barra.setMaximum(len(filas))
         self.barra.setValue(0)
         self.hilo = threading.Thread(target=self._tarea, daemon=True,
-                                     args=(filas, cab, self.navegador.currentText(), self.envio.currentIndex() == 1))
+                                     args=(filas, cab, self.navegador.currentText()))
         self.hilo.start()
         self._botones()
 
-    def _tarea(self, filas, cab, navegador, con_boton):
+    def _tarea(self, filas, cab, navegador):
         """En el hilo de trabajo."""
         s = self.senales
         try:
@@ -1756,7 +1782,6 @@ class VentanaSisplan(QMainWindow):
                 self.robot = sisplan_web.SalidaManual(ekuatia_web.abrir_navegador(navegador), self._pedir, s.estado.emit,
                                                       self.cancelar.is_set)
                 self.robot.abrir_login()
-            self.robot.con_boton = con_boton
             s.estado.emit("Inicia sesión en Sisplan y después toca «Ya inicié sesión: confirmar automatización».")
             s.sesion.emit()
             while True:
@@ -1798,6 +1823,15 @@ class VentanaSisplan(QMainWindow):
         except Exception:  # noqa: BLE001
             return ""
         return f"\n\nGuardé una captura de la pantalla para poder ajustar el robot en:\n{ruta}"
+
+    def _guardar_diagnostico(self):
+        try:
+            ruta = self.robot.diagnostico(os.path.dirname(self.excel.text()))
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, NOMBRE, "No pude guardar el diagnóstico: " + str(e).split("\n")[0][:300])
+            return
+        self.log.appendPlainText(f"Diagnóstico guardado en {ruta}")
+        QDesktopServices.openUrl(QUrl.fromLocalFile(ruta))
 
     def _pedir(self, texto, opciones) -> int:
         """Desde el hilo de trabajo: muestra la pregunta en la ventana y espera la respuesta."""
@@ -1852,7 +1886,7 @@ class VentanaSisplan(QMainWindow):
         self._terminar()
         n = self.registro.sin_confirmar()
         texto = (msg or "Carga terminada.") + (
-            f"\n\nHay {n} fila(s) cargadas en la pantalla de Sisplan, sin guardar. Revisa la lista, guarda en Sisplan y toca "
+            f"\n\nHay {n} fila(s) cargadas en la pantalla de Sisplan, sin guardar. Revisa la lista, toca «Gravar» en Sisplan y después "
             "«Ya guardé en Sisplan»." if n else "")
         self.estado.setText(texto.replace("\n\n", " "))
         QMessageBox.information(self, NOMBRE, texto)

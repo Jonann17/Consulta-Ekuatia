@@ -15,6 +15,7 @@ import csv
 import hashlib
 import json
 import os
+import random
 import re
 import time
 from collections import Counter
@@ -49,12 +50,14 @@ class Fila:
     facturas: list[str] = field(default_factory=list)
     clave: str = ""  # identifica la fila en el registro; una elegida a mano puede repetir el código de barras
     stock: str = ""
+    estimadas: int = 0  # unidades cuyo talle se eligió al azar
 
     def __post_init__(self):
         self.clave = self.clave or self.barra
 
     def __str__(self):
-        return f"{self.barra} · {self.codigo} · talle {self.talle} · {self.cantidad} u."
+        return f"{self.barra} · {self.codigo} · talle {self.talle} · {self.cantidad} u." + (
+            f" · talle estimado ({self.estimadas} de {self.cantidad})" if self.estimadas else "")
 
 
 @dataclass
@@ -183,7 +186,46 @@ class Registro:
         """{unidad: código de barras} de lo elegido que todavía se puede cambiar."""
         return {u: x["fila"]["barra"] for x in self.datos.get("elegidas", []) if not self._firme(x) for u in x["unidades"]}
 
-    def elegir(self, dudas: list[Duda], eleccion: dict[str, str]):
+    def al_azar(self) -> set[str]:
+        """Unidades sin cargar cuyo talle eligió el robot."""
+        return {u for x in self.datos.get("elegidas", []) if not self._firme(x) for u in x.get("azar", [])}
+
+    def elegir_al_azar(self, dudas: list[Duda], seguras: list[Fila], azar=random):
+        """Pone un talle a cada unidad que no lo tiene, sin pasarse del stock de cada talle.
+
+        Cada unidad en stock tiene la misma probabilidad. Lo ya elegido no cambia.
+        """
+        eleccion, hechas = self.eleccion(), self.unidades_firmes()
+        usado = Counter()
+        for f in seguras + self.elegidas():
+            usado[f.barra] += f.cantidad
+        nuevas = set()
+        for d in dudas:
+            for u in d.unidades:
+                if u in hechas or u in eleccion:
+                    continue
+                pesos = []
+                for o in d.opciones:
+                    try:
+                        pesos.append(max(0.0, float(o.stock.replace(",", ".")) - usado[o.barra]))
+                    except ValueError:
+                        pesos.append(0.0)  # sin dato de stock no se usa
+                pesos = [p if p >= 1 else 0 for p in pesos]
+                if not any(pesos):
+                    continue
+                (o,) = azar.choices(d.opciones, pesos)
+                usado[o.barra] += 1
+                eleccion[u] = o.barra
+                nuevas.add(u)
+        if nuevas:
+            self.elegir(dudas, eleccion, self.al_azar() | nuevas)
+
+    def quitar_azar(self, dudas: list[Duda]):
+        azar = self.al_azar()
+        if azar:
+            self.elegir(dudas, {u: b for u, b in self.eleccion().items() if u not in azar})
+
+    def elegir(self, dudas: list[Duda], eleccion: dict[str, str], azar: set[str] = frozenset()):
         """Reemplaza lo elegido que todavía no se cargó. Una fila por código de barras."""
         firmes = self.unidades_firmes()
         elegidas = [x for x in self.datos.get("elegidas", []) if self._firme(x)]
@@ -199,10 +241,13 @@ class Registro:
                 if o is None or u in firmes:
                     continue
                 x = nuevas.setdefault(o.barra, {"fila": {**vars(o), "cantidad": 0, "facturas": [],
-                                                         "clave": f"{o.barra}#{ronda}"}, "unidades": []})
+                                                         "clave": f"{o.barra}#{ronda}"}, "unidades": [], "azar": []})
                 x["fila"]["cantidad"] += 1
                 x["fila"]["facturas"] = list(dict.fromkeys(x["fila"]["facturas"] + d.facturas))
                 x["unidades"].append(u)
+                if u in azar:
+                    x["azar"].append(u)
+                    x["fila"]["estimadas"] += 1
         self.datos["elegidas"] = elegidas + list(nuevas.values())
         self._escribir()
 
@@ -253,11 +298,12 @@ class Registro:
     def exportar(self, filas: list[Fila], ruta: str, dudas: list[Duda] = ()):
         with open(ruta, "w", newline="", encoding="utf-8-sig") as fh:
             w = csv.writer(fh, delimiter=";")
-            w.writerow(["Código de barras", "Código", "Descripción", "Talle", "Color", "Cantidad", "Estado", "Detalle"])
+            w.writerow(["Código de barras", "Código", "Descripción", "Talle", "Color", "Cantidad", "Estado", "Detalle",
+                        "Unidades con talle estimado"])
             for f in filas:
                 x = self.datos["filas"].get(f.clave, {})
                 w.writerow([f.barra, f.codigo, f.descripcion, f.talle, f.color, f.cantidad,
-                            x.get("estado") or "pendiente", x.get("detalle", "")])
+                            x.get("estado") or "pendiente", x.get("detalle", ""), f.estimadas or ""])
             for d, n in self.sin_elegir(dudas):
                 w.writerow(["", d.codigo, d.descripcion, "", "", n, "sin elegir talle", d.motivo])
             for d in dudas:
@@ -274,8 +320,13 @@ var visible = function (e) { if (!e || !e.getClientRects().length) return false;
 var todos = function (sel, raiz) { return Array.from((raiz || document).querySelectorAll(sel)); };
 var sigue = function (a, b) { return !!(a.compareDocumentPosition(b) & 4); };
 var EDIT = 'input:not([type=hidden]):not([type=checkbox]):not([type=radio]), textarea';
+// ids reales de la pantalla de Sisplan; si cambian, se busca por el texto del rótulo
+var IDS = { 'DOCUMENTO': 'txtDocumento', 'DATA MOVIMENTO': 'txtDataMovimentoSaida', 'FUNCIONARIO': 'txtFuncionario',
+    'TIPO SAIDA': 'txtTipoSaida', 'DEPOSITO': 'txtDeposito', 'QUANTIDADE': 'txtQuantidade', 'CODIGO DE BARRAS': 'txtBarra' };
 var campo = function (rotulo, ayuda) {
-    var r = norm(rotulo), marcas = todos('label, span, div, strong, b, p').filter(function (e) {
+    var r = norm(rotulo), propio = document.getElementById(IDS[r] || '');
+    if (propio && visible(propio)) return propio;
+    var marcas = todos('label, span, div, strong, b, p').filter(function (e) {
         return visible(e) && norm(e.textContent) === r; });
     marcas.reverse();
     for (var i = 0; i < marcas.length; i++) {
@@ -289,6 +340,8 @@ var campo = function (rotulo, ayuda) {
     return todos(EDIT).filter(function (x) { return visible(x) && norm(x.placeholder) === norm(ayuda || rotulo); })[0] || null;
 };
 var tablaItems = function () {
+    var propia = document.getElementById('tabela-movimentados');
+    if (propia) return propia;
     var ts = todos('table, [role=grid], [role=table]').filter(function (t) {
         var h = todos('th, [role=columnheader]', t).map(function (x) { return norm(x.textContent); });
         return h.indexOf('CODIGO') >= 0 && h.indexOf('TAM') >= 0 && h.indexOf('QTDE') >= 0; });
@@ -299,24 +352,41 @@ var tablaItems = function () {
 
 JS_CAMPO = _JS + "return campo(arguments[0], arguments[1]);"
 
-# Botón de la lupa: el primero después del campo (el siguiente es el tacho de basura).
+# La lupa: en Sisplan es <button id="btnTipoSaida" class="btn bg-danger">, o sea «btn» + el nombre del
+# campo. Si ese id no está, lo primero que se puede tocar a la derecha del campo, en su misma línea.
+# Lo que parece el tacho se descarta; «danger» no sirve para eso, porque la lupa también lo lleva.
 JS_LUPA = _JS + r"""
 var c = campo(arguments[0], arguments[1]);
-for (var p = c && c.parentElement, k = 0; p && k < 3; p = p.parentElement, k++) {
-    var b = todos('button, a.btn, [role=button]', p).filter(function (x) { return visible(x) && sigue(c, x); })[0];
-    if (b) return b;
-}
-return null;
+if (!c) return null;
+var id = 'BTN' + norm(arguments[0]).replace(/ /g, '');
+var propia = todos('button').filter(function (b) { return norm(b.id) === id && visible(b); })[0];
+if (propia) return propia;
+c.scrollIntoView({ block: 'center' });
+var r = c.getBoundingClientRect(), medio = r.top + r.height / 2;
+var firma = function (e) { return (e.outerHTML || '').slice(0, 600); };
+var tacho = /trash|lixeira|lixo|delete|remove|limpar|clear|excluir/i, lupa = /search|lupa|pesquis|magnif|buscar/i;
+var limite = Math.min.apply(null, [Infinity].concat(todos(EDIT).filter(function (x) { return x !== c && visible(x); })
+    .map(function (x) { return x.getBoundingClientRect(); })
+    .filter(function (q) { return q.left > r.left + 5 && Math.abs(q.top + q.height / 2 - medio) < 15; })
+    .map(function (q) { return q.left; })));
+var cs = todos('button, a, [role=button], [onclick], .input-group-text, .btn, span, i, svg, img').filter(function (e) {
+    var q = e.getBoundingClientRect();
+    return visible(e) && !e.contains(c) && q.width >= 8 && q.width <= 70 && q.height >= 8 && q.height <= 70 &&
+        Math.abs(q.top + q.height / 2 - medio) < 15 && q.left > r.left + r.width / 2 && q.right <= limite && !tacho.test(firma(e));
+}).sort(function (a, b) { return a.getBoundingClientRect().left - b.getBoundingClientRect().left; });
+return cs.filter(function (e) { return lupa.test(firma(e)); })[0] || cs[0] || null;
 """
 
 # En la ventana «Pesquisa de…»: [celda con el código, botón Selecionar].
 JS_PESQUISA = _JS + r"""
 var cod = norm(arguments[0]);
-var bs = todos('button, a.btn').filter(function (b) { return visible(b) && norm(b.textContent) === 'SELECIONAR'; });
+var bs = todos('button, a, [role=button], input[type=button]').filter(function (b) {
+    return visible(b) && norm(b.textContent || b.value) === 'SELECIONAR'; });
 for (var i = 0; i < bs.length; i++)
     for (var p = bs[i].parentElement; p && p !== document.body && !p.contains(tablaItems()); p = p.parentElement) {
-        var td = todos('td, [role=gridcell]', p).filter(function (x) { return visible(x) && norm(x.textContent) === cod; })[0];
-        if (td) return [td, bs[i]];
+        var celda = todos('*', p).filter(function (x) {
+            return !x.children.length && visible(x) && norm(x.textContent) === cod; })[0];
+        if (celda) return [celda, bs[i]];
     }
 return null;
 """
@@ -337,11 +407,14 @@ return { cab: cab, filas: filas, total: total };
 """
 
 JS_AVISO = _JS + r"""
-var cargando = todos('.loadingoverlay').some(visible);
+var cargando = todos('.loadingoverlay, .sisplan-loader').some(visible);
 var a = todos('.swal2-popup, .modal.show, .toast-error, .toast-warning, .alert-danger').filter(visible)
     .map(function (e) { return (e.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 400); }).filter(Boolean);
 return (cargando || a.length) ? { cargando: cargando, texto: a.join(' | ') } : null;
 """
+
+# El botón «+» del código de barras no envía: alterna entre salida y estorno (devolución).
+JS_ESTORNO = "var b = document.getElementById('btnMenosOuMais'); return !!b && b.getAttribute('data-estorno') === 'true';"
 
 JS_TEXTO = _JS + r"""
 var r = norm(arguments[0]);
@@ -349,7 +422,7 @@ return todos('*').filter(function (e) {
     return visible(e) && (norm(e.textContent) === r || norm(e.placeholder) === r); }).pop() || null;
 """
 
-JS_FECHA = r"""
+JS_VALOR = r"""
 var e = arguments[0];
 Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(e, arguments[1]);
 e.dispatchEvent(new Event('input', { bubbles: true }));
@@ -371,10 +444,10 @@ class SalidaManual:
     """preguntar(texto, opciones) -> índice elegido por la persona."""
 
     def __init__(self, driver, preguntar, avisar=lambda m: None, cancelado=lambda: False,
-                 con_boton: bool = False, espera: float = 15):
+                 espera: float = 15):
         self.d = driver
         self.preguntar, self.avisar, self.cancelado = preguntar, avisar, cancelado
-        self.con_boton, self.espera = con_boton, espera
+        self.espera = espera
         self._marco: tuple = ()
 
     # ---------------------------------------------------------- navegador
@@ -430,13 +503,18 @@ class SalidaManual:
             time.sleep(0.2)
 
     def _clic(self, el):
-        from selenium.common.exceptions import WebDriverException
-
-        self.d.execute_script("arguments[0].scrollIntoView({block: 'center'})", el)
-        try:
-            el.click()
-        except WebDriverException:
-            self.d.execute_script("arguments[0].click()", el)
+        """Clic sobre el elemento mismo, no en un punto de la pantalla: Sisplan usa zoom y el punto
+        calculado puede caer en otro lado (por ejemplo, en el tacho)."""
+        self.d.execute_script("""
+            var e = arguments[0], ev = function (T, n) {
+                e.dispatchEvent(new T(n, { bubbles: true, cancelable: true, view: window, button: 0 })); };
+            e.scrollIntoView({ block: 'center' });
+            ev(PointerEvent, 'pointerdown'); ev(MouseEvent, 'mousedown');
+            var f = e.closest('input, textarea, button, a, [tabindex]');
+            if (f) f.focus({ preventScroll: true });
+            ev(PointerEvent, 'pointerup'); ev(MouseEvent, 'mouseup');
+            if (e.click) e.click(); else ev(MouseEvent, 'click');
+        """, el)
 
     def _campo(self, rotulo: str, ayuda: str = ""):
         el = self._esperar(lambda: self._buscar(JS_CAMPO, rotulo, ayuda or rotulo))
@@ -447,17 +525,34 @@ class SalidaManual:
     def _valor(self, rotulo: str, ayuda: str = "") -> str:
         return (self._campo(rotulo, ayuda).get_property("value") or "").strip()
 
-    def _escribir(self, rotulo: str, texto: str, ayuda: str = ""):
+    def _escribir(self, rotulo: str, texto: str, ayuda: str = "", numero: bool = False):
+        from selenium.common.exceptions import WebDriverException
         from selenium.webdriver.common.keys import Keys
 
         el = self._campo(rotulo, ayuda)
-        self._clic(el)
-        el.send_keys(Keys.CONTROL, "a")
-        el.send_keys(Keys.DELETE)
-        el.send_keys(texto)
-        if (el.get_property("value") or "").strip() != texto:
+        quedo = lambda: self._igual(el.get_property("value"), texto, numero)  # noqa: E731
+        try:
+            self._clic(el)
+            self.d.execute_script("arguments[0].select()", el)
+            el.send_keys(Keys.DELETE)
+            el.send_keys(texto)
+        except WebDriverException:
+            if self.cerrado():
+                raise Detenido("Se cerró el navegador.") from None
+        if not self._esperar(quedo, 1):
+            self.d.execute_script(JS_VALOR, el, texto)  # el campo no tomó el teclado
+        if not self._esperar(quedo, 1) and (self.preguntar(
+                f"No pude escribir «{texto}» en «{rotulo}» (quedó «{el.get_property('value')}»).\n\nEscríbelo tú en Sisplan, "
+                "sin presionar Enter, y toca «Ya lo escribí».", ["Ya lo escribí", "Detener"]) != 0 or not quedo()):
             raise Detenido(f"Sisplan no aceptó «{texto}» en «{rotulo}» (quedó «{el.get_property('value')}»).")
         return el
+
+    @staticmethod
+    def _igual(valor, texto: str, numero: bool = False) -> bool:
+        valor = str(valor or "").strip()
+        if numero and re.fullmatch(r"\d+([.,]0+)?", valor):  # la cantidad puede quedar como «2,00»
+            return int(re.split(r"[.,]", valor)[0]) == int(texto)
+        return valor == texto
 
     # ------------------------------------------------------------- sesión
     def abrir_login(self):
@@ -498,23 +593,31 @@ class SalidaManual:
             raise Detenido(f"No reconozco la pantalla «{PANTALLA}»: no encontré el campo «Código de barras» o la lista.")
 
     # ----------------------------------------------------------- cabecera
-    def _elegir(self, rotulo: str, codigo: str, ayuda: str = ""):
-        """Elige con la lupa: fila con ese código y «Selecionar»."""
-        if self._valor(rotulo, ayuda).startswith(f"[{codigo}]"):
+    def _elegir(self, rotulo: str, codigo: str, nombre: str = ""):
+        """Toca la lupa del campo, marca la opción en la lista y toca «Selecionar». No escribe en el campo."""
+        listo = lambda: self._valor(rotulo).startswith(f"[{codigo}]")  # noqa: E731
+        if listo():
             return
-        lupa = self._buscar(JS_LUPA, rotulo, ayuda or rotulo)
-        if not lupa:
-            raise Detenido(f"No encontré la lupa de «{rotulo}».")
-        self._clic(lupa)
-        par = self._esperar(lambda: self._buscar(JS_PESQUISA, codigo))
-        if not par:
-            raise Detenido(f"En la búsqueda de «{rotulo}» no aparece el código {codigo}.")
-        self._clic(par[0])
-        time.sleep(0.3)
-        self._clic(par[1])
-        if not self._esperar(lambda: self._valor(rotulo, ayuda).startswith(f"[{codigo}]")):
-            raise Detenido(f"«{rotulo}» quedó en «{self._valor(rotulo, ayuda)}» y debía ser [{codigo}].")
-        self._esperar(lambda: not self._buscar(JS_AVISO), 5)
+        opcion = nombre or codigo
+        self.avisar(f"{rotulo}: abriendo la lupa para elegir «{opcion}»…")
+        problema = "no encontré la lupa"
+        lupa = self._buscar(JS_LUPA, rotulo, rotulo)
+        if lupa:
+            self._clic(lupa)
+            par = self._esperar(lambda: self._buscar(JS_PESQUISA, codigo))
+            problema = "no apareció la opción en la lista de la lupa"
+            if par:
+                time.sleep(0.6)  # la ventana todavía se está abriendo
+                self._clic(par[0])
+                time.sleep(0.3)
+                self._clic(par[1])
+                problema = "la opción no quedó en el campo"
+                if self._esperar(listo):
+                    self._esperar(lambda: not self._buscar(JS_AVISO), 5)
+                    return
+        if self.preguntar(f"No pude elegir «{opcion}» en «{rotulo}»: {problema}.\n\nElígela tú en Sisplan con la lupa y toca "
+                          "«Ya la elegí».", ["Ya la elegí", "Detener"]) != 0 or not listo():
+            raise Detenido(f"«{rotulo}» debía ser «{opcion}» y quedó en «{self._valor(rotulo)}» ({problema}).")
 
     def cabecera(self, c: Cabecera):
         """Completa lo que falte. Se repasa antes de cada fila por si Sisplan limpia algún campo."""
@@ -523,12 +626,12 @@ class SalidaManual:
         fecha = c.fecha.isoformat()
         el = self._campo("Data movimento")
         if el.get_property("value") != fecha:
-            self.d.execute_script(JS_FECHA, el, fecha)
+            self.d.execute_script(JS_VALOR, el, fecha)
             if self._campo("Data movimento").get_property("value") != fecha:
                 raise Detenido("Sisplan no aceptó la fecha del movimiento.")
-        self._elegir("Funcionário", c.funcionario)
-        self._elegir("Tipo saída", c.tipo)
-        self._elegir("Depósito", c.deposito)
+        self._elegir("Funcionário", c.funcionario, "GERAL" if c.funcionario == FUNCIONARIO else "")
+        self._elegir("Tipo saída", c.tipo, TIPOS_SAIDA.get(c.tipo, ""))
+        self._elegir("Depósito", c.deposito, DEPOSITOS.get(c.deposito, ""))
 
     # -------------------------------------------------------------- filas
     def lista(self) -> dict:
@@ -542,6 +645,21 @@ class SalidaManual:
     def _aviso(self) -> str:
         a = self._buscar(JS_AVISO)
         return a["texto"] if a else ""
+
+    def _se_sumo(self, lista: dict, antes: list, nuevas: list, f: Fila) -> bool:
+        """El mismo código cargado otra vez: Sisplan suma la cantidad a la fila que ya estaba."""
+        i = lista["cab"].index("QTDE")
+        for a in antes:
+            for n in nuevas:
+                if len(a) == len(n) > i and a[:i] + a[i + 1:] == n[:i] + n[i + 1:]:
+                    try:
+                        suma = int(n[i].split(",")[0]) - int(a[i].split(",")[0])
+                    except ValueError:
+                        continue
+                    igual = Fila(f.barra, int(n[i].split(",")[0]), f.codigo, "", f.talle, "")
+                    if suma == f.cantidad and self._coincide(lista, n, igual):
+                        return True
+        return False
 
     @staticmethod
     def _coincide(lista: dict, celdas: list[str], f: Fila) -> bool:
@@ -559,28 +677,19 @@ class SalidaManual:
         """Carga una fila: ("cargado" | "omitido", detalle). Lanza Detenido si la persona para."""
         from selenium.webdriver.common.keys import Keys
 
-        if self._aviso():
+        if not self._esperar(lambda: not self._aviso(), 6):  # los avisos breves se van solos
             self._decidir_aviso_previo()
+        if self._buscar(JS_ESTORNO):
+            raise Detenido("El código de barras está en modo estorno (devolución). Toca el botón «−» que está al lado para "
+                           "volver a «+» y sigue.")
         self.cabecera(c)
         antes = self.lista()
-        self._escribir("Quantidade", str(f.cantidad))  # la cantidad va antes que el código de barras
+        self._escribir("Quantidade", str(f.cantidad), numero=True)  # la cantidad va antes que el código de barras
         el = self._escribir("Código de barras", f.barra, "Barra")
-        if self._valor("Quantidade") != str(f.cantidad):
+        if not self._igual(self._valor("Quantidade"), str(f.cantidad), True):
             raise Detenido("Sisplan cambió la cantidad antes de cargar el código de barras.")
         el = self._campo("Código de barras", "Barra")
-        if self.con_boton:
-            mas = self.d.execute_script(_JS + r"""
-                var c = arguments[0];
-                for (var p = c.parentElement, k = 0; p && k < 3; p = p.parentElement, k++) {
-                    var b = todos('button, a, span, .input-group-text, i', p).filter(function (x) {
-                        return visible(x) && sigue(x, c); })[0];
-                    if (b) return b;
-                } return null;""", el)
-            if not mas:
-                raise Detenido("No encontré el botón «+» del código de barras.")
-            self._clic(mas)
-        else:
-            el.send_keys(Keys.ENTER)
+        el.send_keys(Keys.ENTER)
 
         def paso():
             a = self._buscar(JS_AVISO)
@@ -603,6 +712,9 @@ class SalidaManual:
                     return "cargado", ""
                 if not nuevas:
                     return "cargado", "quedó en otra página de la lista"
+            if not aviso and ahora["total"] == antes["total"] and len(nuevas) == 1 and self._se_sumo(
+                    ahora, antes["filas"], nuevas, f):
+                return "cargado", "se sumó a la fila que ya estaba"
             problema = aviso or ("la lista cambió, pero no como esperaba: " +
                                  (" / ".join(" · ".join(x) for x in nuevas)[:300] or "sin filas nuevas"))
         elif r:

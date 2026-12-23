@@ -1,6 +1,6 @@
 """RPA de salida en Sisplan. Ejecutar: python tests/test_sisplan.py
 
-Con NAVEGADOR=1 prueba también el robot en un Chrome real contra tests/sisplan_simulado.html.
+Con NAVEGADOR=1, 2 o 3 (tres grupos, se pueden correr a la vez) prueba también el robot en un Chrome real contra tests/sisplan_simulado.html.
 """
 import os
 import sys
@@ -99,6 +99,37 @@ def test_dudas():
     assert "sin elegir talle" in t and t.count("cargar a mano") == 2
 
 
+def test_azar():
+    import random
+
+    d = Path(tempfile.mkdtemp())
+    def op(b, stock):
+        return S.Fila(b, 1, "RUN1", "X", b, "N", "0000", stock=stock)
+    dudas = [S.Duda("1", "RUN1", "X", 4, "m", ["F1"], [op("a", "2"), op("b", "2"), op("c", "0"), op("d", "")]),
+             S.Duda("2", "RUN1", "X", 2, "m", ["F2"], [op("a", "2"), op("b", "2")])]
+    seguras = [S.Fila("a", 1, "RUN1", "X", "a", "N", "0000")]
+    r = S.Registro(seguras, carpeta=d, dudas=dudas)
+    r.elegir_al_azar(dudas, seguras, random.Random(1))
+    cant = {x.barra: (x.cantidad, x.estimadas) for x in r.elegidas()}
+    assert cant == {"a": (1, 1), "b": (2, 2)}                      # nunca más que el stock, contando lo seguro
+    assert sum(n for _, n in r.sin_elegir(dudas)) == 3             # sin stock: queda para preguntar
+    antes = r.eleccion()
+    r = S.Registro(seguras, carpeta=d, dudas=dudas)                # al volver a abrir no cambia de talle
+    r.elegir_al_azar(dudas, seguras)
+    assert r.eleccion() == antes
+    assert "talle estimado" in str(r.elegidas()[0])
+    u = next(iter(antes))
+    r.elegir(dudas, {**antes, u: "c"}, r.al_azar() - {u})          # la persona corrige uno
+    r.quitar_azar(dudas)
+    assert r.eleccion() == {u: "c"} and r.elegidas()[0].estimadas == 0
+    vistos = set()
+    for i in range(30):
+        x = S.Registro([], carpeta=d / str(i), dudas=dudas[1:])
+        x.elegir_al_azar(dudas[1:], [], random.Random(i))
+        vistos |= set(x.eleccion().values())
+    assert vistos == {"a", "b"}
+
+
 # ------------------------------------------------------- navegador real
 class _Servidor(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
@@ -116,7 +147,7 @@ def abrir_chrome():
     from selenium.webdriver.chrome.service import Service
 
     op = webdriver.ChromeOptions()
-    for a in ("--headless=new", "--no-sandbox", "--window-size=1400,1000"):
+    for a in ("--headless=new", "--no-sandbox", "--window-size=1000,800"):
         op.add_argument(a)
     if os.environ.get("CHROME_BIN"):
         op.binary_location = os.environ["CHROME_BIN"]
@@ -125,7 +156,7 @@ def abrir_chrome():
     return webdriver.Chrome(options=op)
 
 
-def test_navegador():
+def test_navegador(grupo):
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Servidor)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{srv.server_port}/sisplan_web/login"
@@ -153,40 +184,65 @@ def test_navegador():
 
     try:
         cab = S.Cabecera("555", "0002", fecha=date(2026, 11, 30))
-        r = sesion()
-        assert r.lista()["total"] == 0 or r.lista()["filas"] == []
-        assert r.cargar(fila("7801", 3), cab) == ("cargado", "")
-        assert [js(r, f"$('{i}').value") for i in ("doc", "fecha", "funcionario", "tipo", "deposito")] == \
-            ["555", "2026-11-30", "[00001] - GERAL", "[009] - VENDA LOJA ( SAIDA )", "[0002] - SALON 02"]
-        for i in range(12):                                        # más de una página
-            assert r.cargar(fila(f"90{i}", i + 1, f"P{i}", "M"), cab)[0] == "cargado", i
-        assert js(r, "items.length") == 13 and js(r, "eventos")[:2] == ["7801x3", "900x1"] and not preguntas
-        # código que Sisplan no conoce: pregunta y no reintenta
-        assert r.cargar(fila("404"), cab)[0] == "omitido" and "não encontrado" in preguntas[-1]
-        assert js(r, "eventos").count("404x1") == 1 and "BASURERO" not in js(r, "eventos")
-        # el aviso sigue abierto: no carga nada hasta que se cierre
-        n = js(r, "eventos.length")
-        try:
-            r.cargar(fila("7802", 1, talle="9"), cab)
-            raise AssertionError("debía detenerse")
-        except S.Detenido:
-            assert js(r, "eventos.length") == n
-        ruta = Path(r.diagnostico(tempfile.mkdtemp()))
-        assert (ruta / "pantalla.png").stat().st_size > 1000 and "Quantidade" in (ruta / "marco_1.html").read_text(encoding="utf-8")
+        if grupo == "1":
+            r = sesion()
+            assert r.lista()["total"] == 0 or r.lista()["filas"] == []
+            assert r.cargar(fila("7801", 3), cab) == ("cargado", "")
+            assert [js(r, f"$('{i}').value") for i in ("doc", "fecha", "funcionario", "tipo", "deposito")] == \
+                ["555", "2026-11-30", "[00001] - GERAL", "[009] - VENDA LOJA ( SAIDA )", "[0002] - SALON 02"]
+            for i in range(12):                                        # más de una página
+                assert r.cargar(fila(f"90{i}", i + 1, f"P{i}", "M"), cab)[0] == "cargado", i
+            assert js(r, "items.length") == 13 and js(r, "eventos")[:2] == ["7801x3", "900x1"] and not preguntas
+            # código que Sisplan no conoce: pregunta y no reintenta
+            assert r.cargar(fila("404"), cab)[0] == "omitido" and "não encontrado" in preguntas[-1]
+            assert js(r, "eventos").count("404x1") == 1 and "BASURERO" not in js(r, "eventos")
+            # el aviso sigue abierto: no carga nada hasta que se cierre
+            n = js(r, "eventos.length")
+            try:
+                r.cargar(fila("7802", 1, talle="9"), cab)
+                raise AssertionError("debía detenerse")
+            except S.Detenido:
+                assert js(r, "eventos.length") == n
+            ruta = Path(r.diagnostico(tempfile.mkdtemp()))
+            assert (ruta / "pantalla.png").stat().st_size > 1000 and "Quantidade" in (ruta / "marco_1.html").read_text(encoding="utf-8")
 
-        r = sesion("limpia", con_boton=True)                       # Sisplan borra la cabecera tras cada fila; botón +
-        assert r.cargar(fila("7801"), cab)[0] == r.cargar(fila("7802", 2, talle="9"), cab)[0] == "cargado"
-        assert js(r, "items.map(x => x[10])") == ["0002", "0002"] and not preguntas
-        for modo, texto in (("uno", "no como esperaba"), ("talle", "no como esperaba"), ("mudo", "no cambió")):
-            r = sesion(modo)
-            assert r.cargar(fila("7801", 2), cab)[0] == "omitido" and texto in preguntas[-1], modo
-            assert js(r, "eventos") == ["7801x2"]                  # una sola vez, siempre
-        r = sesion()
-        try:
-            r.cargar(fila("7801"), S.Cabecera("1", "0009"))
-            raise AssertionError("debía detenerse")
-        except S.Detenido as e:
-            assert "0009" in str(e) and js(r, "eventos") == []
+        elif grupo == "2":
+            r = sesion("limpia")                                       # Sisplan borra la cabecera tras cada fila
+            assert r.cargar(fila("7801"), cab)[0] == r.cargar(fila("7802", 2, talle="9"), cab)[0] == "cargado"
+            assert js(r, "items.map(x => x[10])") == ["0002", "0002"] and not preguntas
+            for modo, texto in (("uno", "no como esperaba"), ("talle", "no como esperaba"), ("mudo", "no cambió")):
+                r = sesion(modo)
+                assert r.cargar(fila("7801", 2), cab)[0] == "omitido" and texto in preguntas[-1], modo
+                assert js(r, "eventos") == ["7801x2"]                  # una sola vez, siempre
+        elif grupo == "3":
+            r = sesion("divs")                                         # lupas que no son botones: igual las toca
+            assert r.cargar(fila("7801"), cab)[0] == "cargado" and not preguntas
+            assert js(r, "eventos") == ["7801x1"]                      # ni el tacho, ni texto escrito en esos campos
+            assert js(r, "$('tipo').value + $('deposito').value") == "[009] - VENDA LOJA ( SAIDA )[0002] - SALON 02"
+            r = sesion("mascara")
+            assert r.cargar(fila("7801", 1), cab)[0] == "cargado" and not preguntas
+            js(r, "$('btnMenosOuMais').click()")                      # en estorno no carga nada
+            n = js(r, "eventos.length")
+            try:
+                r.cargar(fila("7801", 1), cab)
+                raise AssertionError("debía detenerse")
+            except S.Detenido as e:
+                assert "estorno" in str(e) and js(r, "eventos.length") == n
+            r = sesion("suma")                                         # mismo código dos veces: Sisplan suma
+            assert r.cargar(fila("7801", 1), cab)[0] == "cargado"
+            assert r.cargar(fila("7801", 2), cab) == ("cargado", "se sumó a la fila que ya estaba") and not preguntas
+            r = sesion("sorda", resp=1)                                # no puede elegir: pide ayuda y no carga
+            try:
+                r.cargar(fila("7801"), cab)
+                raise AssertionError("debía detenerse")
+            except S.Detenido:
+                assert "con la lupa" in preguntas[-1] and js(r, "eventos") == []
+            r = sesion()
+            try:
+                r.cargar(fila("7801"), S.Cabecera("1", "0009"))
+                raise AssertionError("debía detenerse")
+            except S.Detenido as e:
+                assert "0009" in str(e) and js(r, "eventos") == []
     finally:
         d.quit()
         srv.shutdown()
@@ -195,6 +251,7 @@ def test_navegador():
 if __name__ == "__main__":
     test_archivos()
     test_dudas()
+    test_azar()
     if os.environ.get("NAVEGADOR"):
-        test_navegador()
+        test_navegador(os.environ["NAVEGADOR"])
     print("OK")

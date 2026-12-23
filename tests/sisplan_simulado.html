@@ -1,5 +1,5 @@
 <!DOCTYPE html><meta charset="utf-8"><title>Sisplan simulado</title>
-<style>.modal{display:none;position:fixed;top:20px;left:20px;background:#fff;border:1px solid;z-index:9;padding:9px}.modal.show{display:block}</style>
+<style>body{zoom:.9;height:auto}.modal{display:none;position:fixed;top:20px;left:20px;background:#fff;border:1px solid;z-index:9;padding:9px}.modal.show{display:block}</style>
 <script>
 // Imita lo que se ve de Sisplan Web: login, buscador de pantallas, pestaña en un iframe, lupas y lista paginada.
 const q = new URLSearchParams(location.search), modo = q.get('modo') || '';
@@ -20,13 +20,14 @@ addEventListener('DOMContentLoaded', () => {
         $('tab').innerHTML = `<a>Saída Manual Prod.</a><iframe width=1200 height=800 src="/sisplan_web/saida${location.search}"></iframe>`; }; };
     return;
   }
-  const lupa = (id, r) => `<div class=form-group><label>${r} *</label><div><input id=${id} placeholder="${r}"><button data-l=${id}>&#128269;</button><button data-x=${id}>x</button></div></div>`;
+  const raro = modo === 'divs';  // lupa y tacho como íconos, lista sin <table>
+  const lupa = (id, r) => raro ? `<div class=form-group><label>${r} *</label><div style="display:flex"><input id=${id} placeholder="${r}" onkeydown="eventos.push('ESCRIBIO')"><span data-l=${id} style="padding:6px"><i class="fa fa-search">o</i></span><span data-x=${id} style="padding:6px"><i class="fa fa-trash">x</i></span></div></div>` : `<div class=form-group><label>${r} *</label><div><input id=${id} placeholder="${r}"><button class="btn bg-danger" id="${{ tipo: 'btnTipoSaida', deposito: 'btnDeposito', funcionario: 'btnFuncionario' }[id] || ''}" data-l=${id}>&#128269;</button><button class="btn bg-danger" data-x=${id}>x</button></div></div>`;
   document.body.innerHTML = `<h1>Saída Manual (Produto)</h1>
     <div class=form-group><label>Documento *</label><input id=doc placeholder=Documento></div>
     <div class=form-group><label>Data movimento *</label><input type=date id=fecha value="2026-12-22"></div>
     ${lupa('funcionario', 'Funcionário')}${lupa('tipo', 'Tipo saída')}${lupa('deposito', 'Depósito')}${lupa('produto', 'Produto')}
     <div style="display:flex"><div><label>Quantidade</label><input id=qt value=1></div>
-    <div><label>Código de barras <i></i></label><div><button id=mas>+</button><input id=barra placeholder=Barra></div></div></div>
+    <div><label>Código de barras <i></i></label><div><button id=btnMenosOuMais class="btn bg-danger" data-estorno=false>+</button><input id=barra placeholder=Barra></div></div></div>
     <div id=wrap><table><thead><tr>${['Codigo', 'Descrição', 'Cor', 'Desc. Cor', 'Tam', 'Qtde', 'Preço SPED', 'Lote', 'ID', 'Qualidade', 'Depósito'].map(x => `<th>${x}</th>`)
       .join('')}</tr></thead><tbody id=tb></tbody></table><div id=pie></div></div><div id=m class=modal></div>
     <div id=sw class=swal2-popup style="display:none"><span></span><button>OK</button></div>`;
@@ -35,22 +36,29 @@ addEventListener('DOMContentLoaded', () => {
   const pinta = () => { $('tb').innerHTML = items.length ? items.slice(0, 10).map(r => `<tr>${r.map(c => `<td>${c}</td>`).join('')}</tr>`).join('')
       : '<tr><td colspan=11>Nenhum registro encontrado</td></tr>'; $('pie').textContent = items.length ? items.length + ' registros' : ''; };
   pinta();
+  if (modo === 'mascara') {  // la cantidad se formatea sola y el documento ignora el teclado
+    $('qt').oninput = () => setTimeout(() => $('qt').value = $('qt').value.replace(/,.*/, '') + ',00', 0);
+    $('doc').onkeydown = ev => ev.preventDefault();
+  }
   document.querySelectorAll('[data-x]').forEach(b => b.onclick = () => { $(b.dataset.x).value = ''; eventos.push('BASURERO'); });
   document.querySelectorAll('[data-l]').forEach(b => b.onclick = () => setTimeout(() => { let sel;
-    $('m').innerHTML = '<h5>Pesquisa de algo</h5><table>' + LUPAS[b.dataset.l].map(([c, d]) => `<tr><td>${c}</td><td>${d}</td></tr>`).join('') + '</table><button>Selecionar</button><button>x</button>';
+    $('m').innerHTML = '<h5>Pesquisa de algo</h5><table>' + LUPAS[b.dataset.l].map(([c, d]) => raro ? `<div class=fila><div>${c}</div><div>${d}</div></div>` : `<tr><td>${c}</td><td>${d}</td></tr>`).join('') + '</table><button>Selecionar</button><button>x</button>';
     $('m').classList.add('show');
-    $('m').querySelectorAll('tr').forEach(t => t.onclick = () => sel = t);
-    $('m').querySelector('button').onclick = () => { if (!sel) return; $(b.dataset.l).value = `[${sel.cells[0].textContent}] - ${sel.cells[1].textContent}`;
+    $('m').querySelectorAll('tr, .fila').forEach(t => t.onclick = () => sel = t);
+    $('m').querySelector('button').onclick = () => { if (!sel || modo === 'sorda') return; $(b.dataset.l).value = `[${sel.children[0].textContent}] - ${sel.children[1].textContent}`;
       setTimeout(() => $('m').classList.remove('show'), 300); }; }, 300));
   const error = t => { $('sw').style.display = 'block'; document.querySelector('#sw span').textContent = t; };
   document.querySelector('#sw button').onclick = () => $('sw').style.display = 'none';
   const cargar = () => setTimeout(() => { const p = CAT[$('barra').value], n = $('qt').value; eventos.push(`${$('barra').value}x${n}`);
     if (!p) return error('Código de barras não encontrado');
     if (modo === 'mudo') return;
-    items.push([p[0], p[1], '1', 'NEGRO', modo === 'talle' ? '44' : p[2], modo === 'uno' ? '1' : n, '0', '000000', '1', '1', $('deposito').value.slice(1, 5)]);
+    const ya = modo === 'suma' && items.find(r => r[0] === p[0] && r[4] === p[2]);
+    if (ya) ya[5] = String(+ya[5] + +n);
+    else items.push([p[0], p[1], '1', 'NEGRO', modo === 'talle' ? '44' : p[2], modo === 'uno' ? '1' : n, '0', '000000', '1', '1', $('deposito').value.slice(1, 5)]);
     if (modo === 'limpia') { $('deposito').value = ''; $('doc').value = ''; }
     $('barra').value = ''; $('qt').value = 1; pinta(); }, 400);
   $('barra').onkeydown = e => { if (e.key === 'Enter') cargar(); };
-  $('mas').onclick = cargar;
+  // como en Sisplan: el «+» no envía, alterna el estorno
+  $('btnMenosOuMais').onclick = ev => { const b = ev.currentTarget, x = b.dataset.estorno !== 'true'; b.dataset.estorno = x; b.textContent = x ? '-' : '+'; };
 });
 </script><body></body>
