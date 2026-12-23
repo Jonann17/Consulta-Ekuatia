@@ -219,6 +219,11 @@ def test_navegador(grupo):
             assert r.cargar(fila("7801"), cab)[0] == "cargado" and not preguntas
             assert js(r, "eventos") == ["7801x1"]                      # ni el tacho, ni texto escrito en esos campos
             assert js(r, "$('tipo').value + $('deposito').value") == "[009] - VENDA LOJA ( SAIDA )[0002] - SALON 02"
+            for modo in ("persona", "tarde"):                          # lupa que ignora clics de programa, o recién cargada
+                r = sesion(modo)
+                assert r.cargar(fila("7801", 1), cab)[0] == "cargado" and not preguntas, modo
+                assert "BASURERO" not in js(r, "eventos")
+            assert any("no hizo nada" in t for t in r.traza)
             r = sesion("mascara")
             assert r.cargar(fila("7801", 1), cab)[0] == "cargado" and not preguntas
             js(r, "$('btnMenosOuMais').click()")                      # en estorno no carga nada
