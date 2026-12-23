@@ -1507,7 +1507,7 @@ class DialogoTalles(QDialog):
 class VentanaSisplan(QMainWindow):
     titulo = "Salida de inventario (Sisplan)"
     descripcion = ("RPA: carga en Sisplan Web la salida manual de una tienda, con la cantidad y el código de barras de cada "
-                   "talle. Tú inicias sesión y confirmas. El robot no guarda: al final revisas la lista y guardas tú.")
+                   "talle. Tú inicias sesión y confirmas. El robot no guarda: al final revisas la lista y tocas «Gravar».")
 
     def __init__(self, principal):
         super().__init__()
@@ -1585,11 +1585,7 @@ class VentanaSisplan(QMainWindow):
         h.setContentsMargins(0, 0, 0, 0)
         self.navegador = QComboBox()
         self.navegador.addItems(["Edge", "Chrome"])
-        self.envio = QComboBox()
-        self.envio.addItems(["Enter (como el lector)", "Botón +"])
         h.addWidget(self.navegador)
-        h.addWidget(QLabel("Enviar el código con:"))
-        h.addWidget(self.envio)
         h.addStretch()
         f.addRow("Navegador:", fila)
         lay.addWidget(self.g_datos)
@@ -1771,11 +1767,11 @@ class VentanaSisplan(QMainWindow):
         self.barra.setMaximum(len(filas))
         self.barra.setValue(0)
         self.hilo = threading.Thread(target=self._tarea, daemon=True,
-                                     args=(filas, cab, self.navegador.currentText(), self.envio.currentIndex() == 1))
+                                     args=(filas, cab, self.navegador.currentText()))
         self.hilo.start()
         self._botones()
 
-    def _tarea(self, filas, cab, navegador, con_boton):
+    def _tarea(self, filas, cab, navegador):
         """En el hilo de trabajo."""
         s = self.senales
         try:
@@ -1786,7 +1782,6 @@ class VentanaSisplan(QMainWindow):
                 self.robot = sisplan_web.SalidaManual(ekuatia_web.abrir_navegador(navegador), self._pedir, s.estado.emit,
                                                       self.cancelar.is_set)
                 self.robot.abrir_login()
-            self.robot.con_boton = con_boton
             s.estado.emit("Inicia sesión en Sisplan y después toca «Ya inicié sesión: confirmar automatización».")
             s.sesion.emit()
             while True:
@@ -1891,7 +1886,7 @@ class VentanaSisplan(QMainWindow):
         self._terminar()
         n = self.registro.sin_confirmar()
         texto = (msg or "Carga terminada.") + (
-            f"\n\nHay {n} fila(s) cargadas en la pantalla de Sisplan, sin guardar. Revisa la lista, guarda en Sisplan y toca "
+            f"\n\nHay {n} fila(s) cargadas en la pantalla de Sisplan, sin guardar. Revisa la lista, toca «Gravar» en Sisplan y después "
             "«Ya guardé en Sisplan»." if n else "")
         self.estado.setText(texto.replace("\n\n", " "))
         QMessageBox.information(self, NOMBRE, texto)

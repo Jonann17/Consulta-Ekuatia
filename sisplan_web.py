@@ -320,8 +320,13 @@ var visible = function (e) { if (!e || !e.getClientRects().length) return false;
 var todos = function (sel, raiz) { return Array.from((raiz || document).querySelectorAll(sel)); };
 var sigue = function (a, b) { return !!(a.compareDocumentPosition(b) & 4); };
 var EDIT = 'input:not([type=hidden]):not([type=checkbox]):not([type=radio]), textarea';
+// ids reales de la pantalla de Sisplan; si cambian, se busca por el texto del rótulo
+var IDS = { 'DOCUMENTO': 'txtDocumento', 'DATA MOVIMENTO': 'txtDataMovimentoSaida', 'FUNCIONARIO': 'txtFuncionario',
+    'TIPO SAIDA': 'txtTipoSaida', 'DEPOSITO': 'txtDeposito', 'QUANTIDADE': 'txtQuantidade', 'CODIGO DE BARRAS': 'txtBarra' };
 var campo = function (rotulo, ayuda) {
-    var r = norm(rotulo), marcas = todos('label, span, div, strong, b, p').filter(function (e) {
+    var r = norm(rotulo), propio = document.getElementById(IDS[r] || '');
+    if (propio && visible(propio)) return propio;
+    var marcas = todos('label, span, div, strong, b, p').filter(function (e) {
         return visible(e) && norm(e.textContent) === r; });
     marcas.reverse();
     for (var i = 0; i < marcas.length; i++) {
@@ -335,6 +340,8 @@ var campo = function (rotulo, ayuda) {
     return todos(EDIT).filter(function (x) { return visible(x) && norm(x.placeholder) === norm(ayuda || rotulo); })[0] || null;
 };
 var tablaItems = function () {
+    var propia = document.getElementById('tabela-movimentados');
+    if (propia) return propia;
     var ts = todos('table, [role=grid], [role=table]').filter(function (t) {
         var h = todos('th, [role=columnheader]', t).map(function (x) { return norm(x.textContent); });
         return h.indexOf('CODIGO') >= 0 && h.indexOf('TAM') >= 0 && h.indexOf('QTDE') >= 0; });
@@ -351,6 +358,9 @@ JS_CAMPO = _JS + "return campo(arguments[0], arguments[1]);"
 JS_LUPA = _JS + r"""
 var c = campo(arguments[0], arguments[1]);
 if (!c) return null;
+var id = 'BTN' + norm(arguments[0]).replace(/ /g, '');
+var propia = todos('button').filter(function (b) { return norm(b.id) === id && visible(b); })[0];
+if (propia) return propia;
 c.scrollIntoView({ block: 'center' });
 var r = c.getBoundingClientRect(), medio = r.top + r.height / 2;
 var firma = function (e) { return (e.outerHTML || '').slice(0, 600); };
@@ -364,8 +374,7 @@ var cs = todos('button, a, [role=button], [onclick], .input-group-text, .btn, sp
     return visible(e) && !e.contains(c) && q.width >= 8 && q.width <= 70 && q.height >= 8 && q.height <= 70 &&
         Math.abs(q.top + q.height / 2 - medio) < 15 && q.left > r.left + r.width / 2 && q.right <= limite && !tacho.test(firma(e));
 }).sort(function (a, b) { return a.getBoundingClientRect().left - b.getBoundingClientRect().left; });
-var id = 'BTN' + norm(arguments[0]).replace(/ /g, '');
-return cs.filter(function (e) { return norm(e.id) === id; })[0] || cs.filter(function (e) { return lupa.test(firma(e)); })[0] || cs[0] || null;
+return cs.filter(function (e) { return lupa.test(firma(e)); })[0] || cs[0] || null;
 """
 
 # En la ventana «Pesquisa de…»: [celda con el código, botón Selecionar].
@@ -398,11 +407,14 @@ return { cab: cab, filas: filas, total: total };
 """
 
 JS_AVISO = _JS + r"""
-var cargando = todos('.loadingoverlay').some(visible);
+var cargando = todos('.loadingoverlay, .sisplan-loader').some(visible);
 var a = todos('.swal2-popup, .modal.show, .toast-error, .toast-warning, .alert-danger').filter(visible)
     .map(function (e) { return (e.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 400); }).filter(Boolean);
 return (cargando || a.length) ? { cargando: cargando, texto: a.join(' | ') } : null;
 """
+
+# El botón «+» del código de barras no envía: alterna entre salida y estorno (devolución).
+JS_ESTORNO = "var b = document.getElementById('btnMenosOuMais'); return !!b && b.getAttribute('data-estorno') === 'true';"
 
 JS_TEXTO = _JS + r"""
 var r = norm(arguments[0]);
@@ -432,10 +444,10 @@ class SalidaManual:
     """preguntar(texto, opciones) -> índice elegido por la persona."""
 
     def __init__(self, driver, preguntar, avisar=lambda m: None, cancelado=lambda: False,
-                 con_boton: bool = False, espera: float = 15):
+                 espera: float = 15):
         self.d = driver
         self.preguntar, self.avisar, self.cancelado = preguntar, avisar, cancelado
-        self.con_boton, self.espera = con_boton, espera
+        self.espera = espera
         self._marco: tuple = ()
 
     # ---------------------------------------------------------- navegador
@@ -595,6 +607,7 @@ class SalidaManual:
             par = self._esperar(lambda: self._buscar(JS_PESQUISA, codigo))
             problema = "no apareció la opción en la lista de la lupa"
             if par:
+                time.sleep(0.6)  # la ventana todavía se está abriendo
                 self._clic(par[0])
                 time.sleep(0.3)
                 self._clic(par[1])
@@ -664,8 +677,11 @@ class SalidaManual:
         """Carga una fila: ("cargado" | "omitido", detalle). Lanza Detenido si la persona para."""
         from selenium.webdriver.common.keys import Keys
 
-        if self._aviso():
+        if not self._esperar(lambda: not self._aviso(), 6):  # los avisos breves se van solos
             self._decidir_aviso_previo()
+        if self._buscar(JS_ESTORNO):
+            raise Detenido("El código de barras está en modo estorno (devolución). Toca el botón «−» que está al lado para "
+                           "volver a «+» y sigue.")
         self.cabecera(c)
         antes = self.lista()
         self._escribir("Quantidade", str(f.cantidad), numero=True)  # la cantidad va antes que el código de barras
@@ -673,19 +689,7 @@ class SalidaManual:
         if not self._igual(self._valor("Quantidade"), str(f.cantidad), True):
             raise Detenido("Sisplan cambió la cantidad antes de cargar el código de barras.")
         el = self._campo("Código de barras", "Barra")
-        if self.con_boton:
-            mas = self.d.execute_script(_JS + r"""
-                var c = arguments[0];
-                for (var p = c.parentElement, k = 0; p && k < 3; p = p.parentElement, k++) {
-                    var b = todos('button, a, span, .input-group-text, i', p).filter(function (x) {
-                        return visible(x) && sigue(x, c); })[0];
-                    if (b) return b;
-                } return null;""", el)
-            if not mas:
-                raise Detenido("No encontré el botón «+» del código de barras.")
-            self._clic(mas)
-        else:
-            el.send_keys(Keys.ENTER)
+        el.send_keys(Keys.ENTER)
 
         def paso():
             a = self._buscar(JS_AVISO)

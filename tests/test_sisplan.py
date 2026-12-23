@@ -207,7 +207,7 @@ def test_navegador(grupo):
             assert (ruta / "pantalla.png").stat().st_size > 1000 and "Quantidade" in (ruta / "marco_1.html").read_text(encoding="utf-8")
 
         elif grupo == "2":
-            r = sesion("limpia", con_boton=True)                       # Sisplan borra la cabecera tras cada fila; botón +
+            r = sesion("limpia")                                       # Sisplan borra la cabecera tras cada fila
             assert r.cargar(fila("7801"), cab)[0] == r.cargar(fila("7802", 2, talle="9"), cab)[0] == "cargado"
             assert js(r, "items.map(x => x[10])") == ["0002", "0002"] and not preguntas
             for modo, texto in (("uno", "no como esperaba"), ("talle", "no como esperaba"), ("mudo", "no cambió")):
@@ -221,6 +221,13 @@ def test_navegador(grupo):
             assert js(r, "$('tipo').value + $('deposito').value") == "[009] - VENDA LOJA ( SAIDA )[0002] - SALON 02"
             r = sesion("mascara")
             assert r.cargar(fila("7801", 1), cab)[0] == "cargado" and not preguntas
+            js(r, "$('btnMenosOuMais').click()")                      # en estorno no carga nada
+            n = js(r, "eventos.length")
+            try:
+                r.cargar(fila("7801", 1), cab)
+                raise AssertionError("debía detenerse")
+            except S.Detenido as e:
+                assert "estorno" in str(e) and js(r, "eventos.length") == n
             r = sesion("suma")                                         # mismo código dos veces: Sisplan suma
             assert r.cargar(fila("7801", 1), cab)[0] == "cargado"
             assert r.cargar(fila("7801", 2), cab) == ("cargado", "se sumó a la fila que ya estaba") and not preguntas
