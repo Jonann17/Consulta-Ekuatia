@@ -391,6 +391,25 @@ for (var i = 0; i < bs.length; i++)
 return null;
 """
 
+JS_VENTANA = _JS + "return todos('#pesquisaModal, .modal.show').some(visible);"
+
+# Qué hace la página al tocar cada lupa (código de Sisplan, sin datos), para el diagnóstico.
+JS_EVENTOS = r"""
+var out = ['scripts: ' + Array.from(document.scripts).map(function (s) { return s.src; }).filter(Boolean).join('\n  ')];
+var $ = window.jQuery;
+if (!$ || !$._data) return out.join('\n');
+[['document', document], ['body', document.body]].concat(Array.from(document.querySelectorAll(
+    '#btnFuncionario, #btnTipoSaida, #btnDeposito, #txtBarra, #txtQuantidade')).map(function (e) { return ['#' + e.id, e]; }))
+.forEach(function (par) {
+    var evs = $._data(par[1], 'events') || {};
+    Object.keys(evs).forEach(function (n) { evs[n].forEach(function (h) {
+        if (par[0][0] === '#' || /btn(Funcionario|TipoSaida|Deposito)|bg-danger|data-button/.test(h.selector || ''))
+            out.push('--- ' + par[0] + ' ' + n + ' ' + (h.selector || '') + '\n' + String(h.handler).slice(0, 3000));
+    }); });
+});
+return out.join('\n');
+"""
+
 JS_LISTA = _JS + r"""
 var t = tablaItems();
 if (!t) return null;
@@ -448,6 +467,7 @@ class SalidaManual:
         self.d = driver
         self.preguntar, self.avisar, self.cancelado = preguntar, avisar, cancelado
         self.espera = espera
+        self.traza: list[str] = []  # qué funcionó al abrir cada lupa; va en el diagnóstico
         self._marco: tuple = ()
 
     # ---------------------------------------------------------- navegador
@@ -593,6 +613,44 @@ class SalidaManual:
             raise Detenido(f"No reconozco la pantalla «{PANTALLA}»: no encontré el campo «Código de barras» o la lista.")
 
     # ----------------------------------------------------------- cabecera
+    def _abrir_lupa(self, rotulo: str, codigo: str):
+        """Abre la ventana de búsqueda y devuelve [celda, Selecionar], o None.
+
+        En Sisplan la lupa a veces no reacciona al clic del robot. Se prueba de varias formas, y
+        nunca se insiste si la ventana ya está abierta (puede estar trayendo la lista).
+        """
+        from selenium.common.exceptions import WebDriverException
+        from selenium.webdriver.common.keys import Keys
+
+        def teclado(b):
+            # tecla real sobre el botón: para la página es igual a la de una persona y no depende del zoom
+            self.d.execute_script("arguments[0].focus()", b)
+            b.send_keys(Keys.SPACE)
+
+        def jquery(b):
+            self.d.execute_script("if (window.jQuery) jQuery(arguments[0]).trigger('click'); else arguments[0].click();", b)
+
+        lista = lambda: self._buscar(JS_PESQUISA, codigo)  # noqa: E731
+        abierta = lambda: lista() or self._buscar(JS_VENTANA)  # noqa: E731
+        for nombre, abrir in (("teclado", teclado), ("clic", self._clic), ("jquery", jquery), ("teclado", teclado)):
+            self._esperar(lambda: not self._buscar(JS_AVISO), 5)  # con «Carregando…» en pantalla la lupa no responde
+            lupa = self._buscar(JS_LUPA, rotulo, rotulo)
+            if not lupa:
+                break
+            try:
+                abrir(lupa)
+            except WebDriverException as e:
+                if self.cerrado():
+                    raise Detenido("Se cerró el navegador.") from e
+                self.traza.append(f"{rotulo}: {nombre} falló: {str(e).splitlines()[0][:200]}")
+                continue
+            ok = self._esperar(abierta, 4)
+            self.traza.append(f"{rotulo}: {nombre} {'abrió la ventana' if ok else 'no hizo nada'}")
+            if ok:
+                return self._esperar(lista)
+        self.avisar(f"No pude abrir la lupa de «{rotulo}». Tócala tú en Sisplan: el robot elige «{codigo}» y sigue.")
+        return self._esperar(lista, 60)
+
     def _elegir(self, rotulo: str, codigo: str, nombre: str = ""):
         """Toca la lupa del campo, marca la opción en la lista y toca «Selecionar». No escribe en el campo."""
         listo = lambda: self._valor(rotulo).startswith(f"[{codigo}]")  # noqa: E731
@@ -603,8 +661,7 @@ class SalidaManual:
         problema = "no encontré la lupa"
         lupa = self._buscar(JS_LUPA, rotulo, rotulo)
         if lupa:
-            self._clic(lupa)
-            par = self._esperar(lambda: self._buscar(JS_PESQUISA, codigo))
+            par = self._abrir_lupa(rotulo, codigo)
             problema = "no apareció la opción en la lista de la lupa"
             if par:
                 time.sleep(0.6)  # la ventana todavía se está abriendo
@@ -738,6 +795,8 @@ class SalidaManual:
     # -------------------------------------------------------- diagnóstico
     def diagnostico(self, carpeta: str) -> str:
         """Captura y HTML de la pantalla (sin las contraseñas) para ajustar el robot si algo no se encuentra."""
+        from selenium.common.exceptions import WebDriverException
+
         destino = Path(carpeta) / f"diagnostico_sisplan_{datetime.now():%Y%m%d_%H%M%S}"
         destino.mkdir(parents=True, exist_ok=True)
         self._ir(())
@@ -747,6 +806,11 @@ class SalidaManual:
                 html = re.sub(r"(?is)<script\b.*?</script>", "", self.d.page_source)
                 html = re.sub(r"(?i)(<input[^>]*type=[\"']?(?:password|hidden)[^>]*?value=)([\"']).*?\2", r"\1\2\2", html)
                 (destino / f"marco_{n}.html").write_text(html, encoding="utf-8")
+                try:
+                    (destino / f"eventos_{n}.txt").write_text(self.d.execute_script(JS_EVENTOS), encoding="utf-8")
+                except WebDriverException:
+                    pass
+        (destino / "pasos.txt").write_text("\n".join(self.traza), encoding="utf-8")
         return str(destino)
 
     def cerrar(self):
