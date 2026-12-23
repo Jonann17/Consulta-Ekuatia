@@ -1564,7 +1564,7 @@ class VentanaSisplan(QMainWindow):
         f.addRow("Fecha del movimiento:", self.fecha)
         self.tipo = ComboSinRueda()
         for k, v in sisplan_web.TIPOS_SAIDA.items():
-            self.tipo.addItem(f"[{k}] - {v}", k)
+            self.tipo.addItem(v, k)
         f.addRow("Tipo de salida:", self.tipo)
         self.l_deposito = QLabel("—")
         f.addRow("Depósito:", self.l_deposito)
@@ -1574,6 +1574,12 @@ class VentanaSisplan(QMainWindow):
         self.maximo.setValue(1)
         self.maximo.setToolTip("Empieza con 1 fila para comprobar que todo sale bien. En 0 carga todas.")
         f.addRow("Cuántas filas cargar ahora:", self.maximo)
+        self.azar = QCheckBox("Si la factura no dice el talle, elegir uno al azar que tenga stock")
+        self.azar.setChecked(True)
+        self.azar.setToolTip("Quedan marcados como «talle estimado» en el registro y en el archivo «- carga.csv».\n"
+                             "El total por producto queda bien; el stock por talle puede no coincidir con el local.")
+        self.azar.toggled.connect(self._cambiar_azar)
+        f.addRow("", self.azar)
         fila = QWidget()
         h = QHBoxLayout(fila)
         h.setContentsMargins(0, 0, 0, 0)
@@ -1653,15 +1659,28 @@ class VentanaSisplan(QMainWindow):
             self._botones()
             return
         self.seguras, self.dudas, self.registro = filas, dudas, registro
-        self.filas = filas + registro.elegidas()
         self.excel.setText(ruta)
-        self.l_deposito.setText(f"[{deps[0]}] - {sisplan_web.DEPOSITOS[deps[0]]}")
+        self._aplicar_azar()
+        self.l_deposito.setText(sisplan_web.DEPOSITOS[deps[0]])
         self._resumen()
         self._botones()
         if registro.sin_confirmar():
             QMessageBox.warning(self, NOMBRE, f"La última vez quedaron {registro.sin_confirmar()} fila(s) cargadas en Sisplan "
                                               "sin confirmar. Fíjate en Sisplan si esa salida se guardó y toca el botón que "
                                               "corresponda en el paso 3.")
+
+    def _aplicar_azar(self):
+        if self.azar.isChecked():
+            self.registro.elegir_al_azar(self.dudas, self.seguras)
+        else:
+            self.registro.quitar_azar(self.dudas)
+        self.filas = self.seguras + self.registro.elegidas()
+
+    def _cambiar_azar(self):
+        if self.registro:
+            self._aplicar_azar()
+            self._resumen()
+            self._botones()
 
     def _pendientes(self) -> list:
         # las que Sisplan ya rechazó van al final
@@ -1673,8 +1692,10 @@ class VentanaSisplan(QMainWindow):
         p = self._pendientes()
         dudosas = sum(n for _, n in self.registro.sin_elegir(self.dudas))
         a_mano = sum(not d.opciones for d in self.dudas)
+        azar = sum(f.estimadas for f in self.filas)
         self.info.setText(f"{len(self.filas)} talles, {sum(f.cantidad for f in self.filas)} unidades · ya guardados: "
                           f"{guardadas} · faltan: {len(p)}." +
+                          (f" Talle estimado al azar: {azar} unidad(es)." if azar else "") +
                           (f" Dudosas: {dudosas} unidad(es) sin talle; las eliges al final." if dudosas else "") +
                           (f" {a_mano} producto(s) sin BARRACLI: a mano." if a_mano else ""))
 
@@ -1682,7 +1703,10 @@ class VentanaSisplan(QMainWindow):
         d = DialogoTalles(self, self.dudas, self.registro)
         if d.exec() != QDialog.DialogCode.Accepted:
             return
-        self.registro.elegir(self.dudas, d.eleccion())
+        antes, nueva = self.registro.eleccion(), d.eleccion()
+        # si la persona cambió el talle, deja de ser estimado
+        azar = {u for u in self.registro.al_azar() if nueva.get(u) == antes[u]}
+        self.registro.elegir(self.dudas, nueva, azar)
         self.filas = self.seguras + self.registro.elegidas()
         self._resumen()
         self._botones()

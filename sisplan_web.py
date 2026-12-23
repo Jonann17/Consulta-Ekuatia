@@ -15,6 +15,7 @@ import csv
 import hashlib
 import json
 import os
+import random
 import re
 import time
 from collections import Counter
@@ -49,12 +50,14 @@ class Fila:
     facturas: list[str] = field(default_factory=list)
     clave: str = ""  # identifica la fila en el registro; una elegida a mano puede repetir el código de barras
     stock: str = ""
+    estimadas: int = 0  # unidades cuyo talle se eligió al azar
 
     def __post_init__(self):
         self.clave = self.clave or self.barra
 
     def __str__(self):
-        return f"{self.barra} · {self.codigo} · talle {self.talle} · {self.cantidad} u."
+        return f"{self.barra} · {self.codigo} · talle {self.talle} · {self.cantidad} u." + (
+            f" · talle estimado ({self.estimadas} de {self.cantidad})" if self.estimadas else "")
 
 
 @dataclass
@@ -183,7 +186,46 @@ class Registro:
         """{unidad: código de barras} de lo elegido que todavía se puede cambiar."""
         return {u: x["fila"]["barra"] for x in self.datos.get("elegidas", []) if not self._firme(x) for u in x["unidades"]}
 
-    def elegir(self, dudas: list[Duda], eleccion: dict[str, str]):
+    def al_azar(self) -> set[str]:
+        """Unidades sin cargar cuyo talle eligió el robot."""
+        return {u for x in self.datos.get("elegidas", []) if not self._firme(x) for u in x.get("azar", [])}
+
+    def elegir_al_azar(self, dudas: list[Duda], seguras: list[Fila], azar=random):
+        """Pone un talle a cada unidad que no lo tiene, sin pasarse del stock de cada talle.
+
+        Cada unidad en stock tiene la misma probabilidad. Lo ya elegido no cambia.
+        """
+        eleccion, hechas = self.eleccion(), self.unidades_firmes()
+        usado = Counter()
+        for f in seguras + self.elegidas():
+            usado[f.barra] += f.cantidad
+        nuevas = set()
+        for d in dudas:
+            for u in d.unidades:
+                if u in hechas or u in eleccion:
+                    continue
+                pesos = []
+                for o in d.opciones:
+                    try:
+                        pesos.append(max(0.0, float(o.stock.replace(",", ".")) - usado[o.barra]))
+                    except ValueError:
+                        pesos.append(0.0)  # sin dato de stock no se usa
+                pesos = [p if p >= 1 else 0 for p in pesos]
+                if not any(pesos):
+                    continue
+                (o,) = azar.choices(d.opciones, pesos)
+                usado[o.barra] += 1
+                eleccion[u] = o.barra
+                nuevas.add(u)
+        if nuevas:
+            self.elegir(dudas, eleccion, self.al_azar() | nuevas)
+
+    def quitar_azar(self, dudas: list[Duda]):
+        azar = self.al_azar()
+        if azar:
+            self.elegir(dudas, {u: b for u, b in self.eleccion().items() if u not in azar})
+
+    def elegir(self, dudas: list[Duda], eleccion: dict[str, str], azar: set[str] = frozenset()):
         """Reemplaza lo elegido que todavía no se cargó. Una fila por código de barras."""
         firmes = self.unidades_firmes()
         elegidas = [x for x in self.datos.get("elegidas", []) if self._firme(x)]
@@ -199,10 +241,13 @@ class Registro:
                 if o is None or u in firmes:
                     continue
                 x = nuevas.setdefault(o.barra, {"fila": {**vars(o), "cantidad": 0, "facturas": [],
-                                                         "clave": f"{o.barra}#{ronda}"}, "unidades": []})
+                                                         "clave": f"{o.barra}#{ronda}"}, "unidades": [], "azar": []})
                 x["fila"]["cantidad"] += 1
                 x["fila"]["facturas"] = list(dict.fromkeys(x["fila"]["facturas"] + d.facturas))
                 x["unidades"].append(u)
+                if u in azar:
+                    x["azar"].append(u)
+                    x["fila"]["estimadas"] += 1
         self.datos["elegidas"] = elegidas + list(nuevas.values())
         self._escribir()
 
@@ -253,11 +298,12 @@ class Registro:
     def exportar(self, filas: list[Fila], ruta: str, dudas: list[Duda] = ()):
         with open(ruta, "w", newline="", encoding="utf-8-sig") as fh:
             w = csv.writer(fh, delimiter=";")
-            w.writerow(["Código de barras", "Código", "Descripción", "Talle", "Color", "Cantidad", "Estado", "Detalle"])
+            w.writerow(["Código de barras", "Código", "Descripción", "Talle", "Color", "Cantidad", "Estado", "Detalle",
+                        "Unidades con talle estimado"])
             for f in filas:
                 x = self.datos["filas"].get(f.clave, {})
                 w.writerow([f.barra, f.codigo, f.descripcion, f.talle, f.color, f.cantidad,
-                            x.get("estado") or "pendiente", x.get("detalle", "")])
+                            x.get("estado") or "pendiente", x.get("detalle", ""), f.estimadas or ""])
             for d, n in self.sin_elegir(dudas):
                 w.writerow(["", d.codigo, d.descripcion, "", "", n, "sin elegir talle", d.motivo])
             for d in dudas:
@@ -299,24 +345,37 @@ var tablaItems = function () {
 
 JS_CAMPO = _JS + "return campo(arguments[0], arguments[1]);"
 
-# Botón de la lupa: el primero después del campo (el siguiente es el tacho de basura).
+# La lupa: lo primero que se puede tocar a la derecha del campo, en su misma línea. Se ubica por
+# posición porque puede ser un botón, un enlace o un ícono. Lo que parece el tacho se descarta.
 JS_LUPA = _JS + r"""
 var c = campo(arguments[0], arguments[1]);
-for (var p = c && c.parentElement, k = 0; p && k < 3; p = p.parentElement, k++) {
-    var b = todos('button, a.btn, [role=button]', p).filter(function (x) { return visible(x) && sigue(c, x); })[0];
-    if (b) return b;
-}
-return null;
+if (!c) return null;
+c.scrollIntoView({ block: 'center' });
+var r = c.getBoundingClientRect(), medio = r.top + r.height / 2;
+var firma = function (e) { return (e.outerHTML || '').slice(0, 600); };
+var tacho = /trash|lixeira|lixo|delete|remove|limpar|clear|danger|excluir/i, lupa = /search|lupa|pesquis|magnif|buscar/i;
+var limite = Math.min.apply(null, [Infinity].concat(todos(EDIT).filter(function (x) { return x !== c && visible(x); })
+    .map(function (x) { return x.getBoundingClientRect(); })
+    .filter(function (q) { return q.left > r.left + 5 && Math.abs(q.top + q.height / 2 - medio) < 15; })
+    .map(function (q) { return q.left; })));
+var cs = todos('button, a, [role=button], [onclick], .input-group-text, .btn, span, i, svg, img').filter(function (e) {
+    var q = e.getBoundingClientRect();
+    return visible(e) && !e.contains(c) && q.width >= 8 && q.width <= 70 && q.height >= 8 && q.height <= 70 &&
+        Math.abs(q.top + q.height / 2 - medio) < 15 && q.left > r.left + r.width / 2 && q.right <= limite && !tacho.test(firma(e));
+}).sort(function (a, b) { return a.getBoundingClientRect().left - b.getBoundingClientRect().left; });
+return cs.filter(function (e) { return lupa.test(firma(e)); })[0] || cs[0] || null;
 """
 
 # En la ventana «Pesquisa de…»: [celda con el código, botón Selecionar].
 JS_PESQUISA = _JS + r"""
 var cod = norm(arguments[0]);
-var bs = todos('button, a.btn').filter(function (b) { return visible(b) && norm(b.textContent) === 'SELECIONAR'; });
+var bs = todos('button, a, [role=button], input[type=button]').filter(function (b) {
+    return visible(b) && norm(b.textContent || b.value) === 'SELECIONAR'; });
 for (var i = 0; i < bs.length; i++)
     for (var p = bs[i].parentElement; p && p !== document.body && !p.contains(tablaItems()); p = p.parentElement) {
-        var td = todos('td, [role=gridcell]', p).filter(function (x) { return visible(x) && norm(x.textContent) === cod; })[0];
-        if (td) return [td, bs[i]];
+        var celda = todos('*', p).filter(function (x) {
+            return !x.children.length && visible(x) && norm(x.textContent) === cod; })[0];
+        if (celda) return [celda, bs[i]];
     }
 return null;
 """
@@ -498,23 +557,30 @@ class SalidaManual:
             raise Detenido(f"No reconozco la pantalla «{PANTALLA}»: no encontré el campo «Código de barras» o la lista.")
 
     # ----------------------------------------------------------- cabecera
-    def _elegir(self, rotulo: str, codigo: str, ayuda: str = ""):
-        """Elige con la lupa: fila con ese código y «Selecionar»."""
-        if self._valor(rotulo, ayuda).startswith(f"[{codigo}]"):
+    def _elegir(self, rotulo: str, codigo: str, nombre: str = ""):
+        """Toca la lupa del campo, marca la opción en la lista y toca «Selecionar». No escribe en el campo."""
+        listo = lambda: self._valor(rotulo).startswith(f"[{codigo}]")  # noqa: E731
+        if listo():
             return
-        lupa = self._buscar(JS_LUPA, rotulo, ayuda or rotulo)
-        if not lupa:
-            raise Detenido(f"No encontré la lupa de «{rotulo}».")
-        self._clic(lupa)
-        par = self._esperar(lambda: self._buscar(JS_PESQUISA, codigo))
-        if not par:
-            raise Detenido(f"En la búsqueda de «{rotulo}» no aparece el código {codigo}.")
-        self._clic(par[0])
-        time.sleep(0.3)
-        self._clic(par[1])
-        if not self._esperar(lambda: self._valor(rotulo, ayuda).startswith(f"[{codigo}]")):
-            raise Detenido(f"«{rotulo}» quedó en «{self._valor(rotulo, ayuda)}» y debía ser [{codigo}].")
-        self._esperar(lambda: not self._buscar(JS_AVISO), 5)
+        opcion = nombre or codigo
+        self.avisar(f"{rotulo}: abriendo la lupa para elegir «{opcion}»…")
+        problema = "no encontré la lupa"
+        lupa = self._buscar(JS_LUPA, rotulo, rotulo)
+        if lupa:
+            self._clic(lupa)
+            par = self._esperar(lambda: self._buscar(JS_PESQUISA, codigo))
+            problema = "no apareció la opción en la lista de la lupa"
+            if par:
+                self._clic(par[0])
+                time.sleep(0.3)
+                self._clic(par[1])
+                problema = "la opción no quedó en el campo"
+                if self._esperar(listo):
+                    self._esperar(lambda: not self._buscar(JS_AVISO), 5)
+                    return
+        if self.preguntar(f"No pude elegir «{opcion}» en «{rotulo}»: {problema}.\n\nElígela tú en Sisplan con la lupa y toca "
+                          "«Ya la elegí».", ["Ya la elegí", "Detener"]) != 0 or not listo():
+            raise Detenido(f"«{rotulo}» debía ser «{opcion}» y quedó en «{self._valor(rotulo)}» ({problema}).")
 
     def cabecera(self, c: Cabecera):
         """Completa lo que falte. Se repasa antes de cada fila por si Sisplan limpia algún campo."""
@@ -526,9 +592,9 @@ class SalidaManual:
             self.d.execute_script(JS_FECHA, el, fecha)
             if self._campo("Data movimento").get_property("value") != fecha:
                 raise Detenido("Sisplan no aceptó la fecha del movimiento.")
-        self._elegir("Funcionário", c.funcionario)
-        self._elegir("Tipo saída", c.tipo)
-        self._elegir("Depósito", c.deposito)
+        self._elegir("Funcionário", c.funcionario, "GERAL" if c.funcionario == FUNCIONARIO else "")
+        self._elegir("Tipo saída", c.tipo, TIPOS_SAIDA.get(c.tipo, ""))
+        self._elegir("Depósito", c.deposito, DEPOSITOS.get(c.deposito, ""))
 
     # -------------------------------------------------------------- filas
     def lista(self) -> dict:
@@ -542,6 +608,21 @@ class SalidaManual:
     def _aviso(self) -> str:
         a = self._buscar(JS_AVISO)
         return a["texto"] if a else ""
+
+    def _se_sumo(self, lista: dict, antes: list, nuevas: list, f: Fila) -> bool:
+        """El mismo código cargado otra vez: Sisplan suma la cantidad a la fila que ya estaba."""
+        i = lista["cab"].index("QTDE")
+        for a in antes:
+            for n in nuevas:
+                if len(a) == len(n) > i and a[:i] + a[i + 1:] == n[:i] + n[i + 1:]:
+                    try:
+                        suma = int(n[i].split(",")[0]) - int(a[i].split(",")[0])
+                    except ValueError:
+                        continue
+                    igual = Fila(f.barra, int(n[i].split(",")[0]), f.codigo, "", f.talle, "")
+                    if suma == f.cantidad and self._coincide(lista, n, igual):
+                        return True
+        return False
 
     @staticmethod
     def _coincide(lista: dict, celdas: list[str], f: Fila) -> bool:
@@ -603,6 +684,9 @@ class SalidaManual:
                     return "cargado", ""
                 if not nuevas:
                     return "cargado", "quedó en otra página de la lista"
+            if not aviso and ahora["total"] == antes["total"] and len(nuevas) == 1 and self._se_sumo(
+                    ahora, antes["filas"], nuevas, f):
+                return "cargado", "se sumó a la fila que ya estaba"
             problema = aviso or ("la lista cambió, pero no como esperaba: " +
                                  (" / ".join(" · ".join(x) for x in nuevas)[:300] or "sin filas nuevas"))
         elif r:
