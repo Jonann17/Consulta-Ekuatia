@@ -1,9 +1,9 @@
 @echo off
-REM Genera dist\ConsultaEkuatia.exe en esta PC (requiere Python 3.10+).
+REM Genera dist\RPA_NY_STORE.exe en esta PC (requiere Python 3.10+).
 cd /d "%~dp0"
 python -m pip install --upgrade pip
-python -m pip install -r requirements.txt pyinstaller
-python -m PyInstaller --noconfirm --onefile --windowed --name ConsultaEkuatia --collect-all selenium app.py
+python -m pip install -r requirements.txt pyinstaller pillow
+python -m PyInstaller --noconfirm --onefile --windowed --name RPA_NY_STORE --collect-all selenium --icon assets/icono.ico --add-data "assets;assets" app.py
 echo.
-echo Listo: dist\ConsultaEkuatia.exe
+echo Listo: dist\RPA_NY_STORE.exe
 pause

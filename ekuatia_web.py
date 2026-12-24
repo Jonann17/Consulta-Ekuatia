@@ -125,6 +125,13 @@ def abrir_navegador(preferido: str = "Edge"):
     raise RuntimeError("No se pudo abrir Edge ni Chrome.\n" + "\n".join(errores))
 
 
+def cerrado(driver) -> bool:
+    try:
+        return not driver.window_handles
+    except Exception:  # noqa: BLE001
+        return True
+
+
 class ConsultaEkuatia:
     def __init__(self, driver, espera_captcha: int = 180, avisar=lambda m: None, cancelado=lambda: False):
         self.d = driver

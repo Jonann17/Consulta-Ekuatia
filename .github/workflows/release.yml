@@ -44,7 +44,7 @@ jobs:
       - name: Instalar dependencias
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt pyinstaller
+          python -m pip install -r requirements.txt pyinstaller pillow
 
       - name: Probar el núcleo
         run: |
@@ -56,14 +56,15 @@ jobs:
           python tests/test_bases.py
           python tests/test_barras.py
           python tests/test_sisplan.py
+          python tests/test_produto.py
 
       - name: Compilar .exe
-        run: python -m PyInstaller --noconfirm --onefile --windowed --name ConsultaEkuatia --collect-all selenium app.py
+        run: python -m PyInstaller --noconfirm --onefile --windowed --name RPA_NY_STORE --collect-all selenium --icon assets/icono.ico --add-data "assets;assets" app.py
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ConsultaEkuatia-${{ steps.ver.outputs.version }}
-          path: dist/ConsultaEkuatia.exe
+          name: RPA_NY_STORE-${{ steps.ver.outputs.version }}
+          path: dist/RPA_NY_STORE.exe
 
       - name: Publicar pre-release de prueba
         if: startsWith(github.ref, 'refs/tags/v')
@@ -71,8 +72,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/ConsultaEkuatia.exe --verify-tag --prerelease \
-            --title "Consulta e-Kuatia $GITHUB_REF_NAME (prueba)" \
+          gh release create "$GITHUB_REF_NAME" dist/RPA_NY_STORE.exe --verify-tag --prerelease \
+            --title "RPA NY STORE $GITHUB_REF_NAME (prueba)" \
             --notes "Versión de prueba para Windows. Recomendado: probar primero con el rango 1 a 3. Si Windows SmartScreen avisa: *Más información* → *Ejecutar de todas formas*."
 
       - name: Publicar Release
@@ -82,5 +83,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           v="v${{ steps.ver.outputs.version }}"
-          gh release create "$v" dist/ConsultaEkuatia.exe \
-            --target "$GITHUB_SHA" --title "Consulta e-Kuatia $v" --generate-notes
+          gh release create "$v" dist/RPA_NY_STORE.exe \
+            --target "$GITHUB_SHA" --title "RPA NY STORE $v" --generate-notes

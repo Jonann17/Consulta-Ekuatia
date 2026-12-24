@@ -11,11 +11,49 @@ const $ = i => document.getElementById(i);
 addEventListener('DOMContentLoaded', () => {
   if (!location.pathname.includes('sisplan')) return;
   if (location.pathname.endsWith('/login')) { document.body.innerHTML = '<label>Usuario<input></label><button onclick="location.href=\'/sisplan_web/index\' + location.search">Entrar</button>'; return; }
+  if (location.pathname.endsWith('/produto')) {  // Cadastros › Produto: tabla con encabezado aparte y búsqueda en el servidor
+    const P = [['00001', '', 'PRODUTO TESTE'], ['HQ0116', '1071', 'CALZADO BARREDA'], ['HQ0116-B', '1072', 'CALZADO BARREDA B'], ['JX9', '2900001', 'REMERA'], ['OCUPADO', '', 'X'], ['DOBLE', '', 'X'], ['COLORES', '', 'X'], ['ZAPA', '', 'X'], ['IH1288034', '', 'REMERA NIKE']];
+    const B = window.B = { IH1288034: [['P', ''], ['M', ''], ['G', ''], ['GG', ''], ['G/GG', ''], ['P/M', '']], OCUPADO: [['M', '111'], ['G', '']], DOBLE: [['G/GG', ''], ['P/PP', '']],
+      COLORES: [['M', ''], ['M', '']], ZAPA: [['8', ''], ['8/5', ''], ['10/5', '']], JX9: [['M', '']] };
+    const th = '<tr><th><input type=checkbox></th><th>Código Produto <i style="display:none">Filtrar</i></th><th>Código2</th><th>Descrição</th></tr>';
+    document.body.innerHTML = `<h1>Produto</h1><button onclick="eventos.push('INCLUIR')">Incluir</button><input type=search placeholder="Pesquisar...">
+      <table><thead>${th}</thead></table><table><thead style="visibility:collapse">${th}</thead><tbody id=tp></tbody></table><div id=ld class=sisplan-loader style="display:none">Carregando...</div>`;
+    window.eventos = []; let turno = 0;
+    const pinta = v => { $('tp').innerHTML = P.filter(p => p.join(' ').includes(v)).map(p => `<tr><td></td><td><div><button data-c="${p[0]}">${p[0]}</button><div class=menu style="display:none">${['Editar', 'Excluir', 'Duplicar', 'Gera Barras'].map(o => `<a data-o="${o}">${o}</a><br>`).join('')}</div></div></td><td>${p[1]}</td><td>${p[2]}</td></tr>`).join('') || '<tr><td colspan=4>Nenhum registro encontrado</td></tr>'; };
+    pinta('');
+    const v = document.createElement('div'); v.className = 'modal'; document.body.append(v);
+    const sw = document.createElement('div'); sw.className = 'swal2-popup'; sw.style.display = 'none'; document.body.append(sw);
+    const cierra = () => { v.classList.remove('show'); v.style.cssText = 'display:block;opacity:.4'; setTimeout(() => { v.style.cssText = ''; v.innerHTML = ''; }, 400); };
+    document.addEventListener('click', ev => { const t = ev.target;
+      if (t.dataset.c) { const m = t.nextElementSibling; m.style.display = m.style.display === 'none' ? 'block' : 'none'; return; }
+      document.querySelectorAll('.menu').forEach(m => m.style.display = 'none');
+      if (!t.dataset.o) return;
+      if (t.dataset.o !== 'Gera Barras') { eventos.push(t.dataset.o); return; }
+      const c = t.closest('td').querySelector('button').dataset.c, cab = '<tr>' + ['QUALIDADE', 'COR', 'DESC_COR', 'TAM', 'BARRA', 'BARRA28', 'BARRACLI <i>filtro</i>', 'ID'].map(x => `<th>${x}</th>`).join('') + '</tr>';
+      setTimeout(() => { v.innerHTML = `<div><h5>Barra - Cadastro de Itens de Estoque</h5><button class=close>×</button></div><label>Codigo Produto</label><input disabled value="${c}"><input disabled value="desc">
+          <table><thead>${cab}</thead></table><table><thead style="visibility:collapse">${cab}</thead><tbody></tbody></table><p>${B[c].length} registros</p><button>Confirmar</button><button>Gera EAN13</button><button>Gera Barra 128</button>`;
+        v.classList.add('show');
+        setTimeout(() => { v.querySelector('tbody').innerHTML = B[c].map(([t, b], i) => `<tr><td>1</td><td>0000${i}</td><td>BLANCO</td><td>${t}</td><td><input></td><td><input value="0567${i}"></td><td><input value="${b}"></td><td>${i}</td></tr>`).join('');
+          const datos = B[c].map(x => x[1]);  // como en la página real, el valor se toma con «change»
+          v.querySelectorAll('tbody tr').forEach((r, i) => r.cells[6].firstChild.onchange = e => datos[i] = e.target.value);
+          const [x, ok, ean, b128] = v.querySelectorAll('button'); x.onclick = () => { eventos.push('cerrar'); cierra(); };
+          ean.onclick = b128.onclick = () => eventos.push('GERA');
+          ok.onclick = () => { eventos.push('confirmar ' + c); const falla = modo === 'falla';
+            if (!falla) datos.forEach((d, i) => B[c][i][1] = d);
+            setTimeout(() => { sw.innerHTML = `<p>${falla ? 'Erro ao salvar' : 'Registro salvo com sucesso!'}</p><button>OK</button>`; sw.style.display = 'block';
+              sw.querySelector('button').onclick = () => { sw.style.display = 'none'; if (!falla) cierra(); }; }, 500); }; }, 300); }, 300);
+    });
+    document.querySelector('input[type=search]').oninput = ev => { const v = ev.target.value, n = ++turno;
+      setTimeout(() => { if (n !== turno) return; $('ld').style.display = 'block'; setTimeout(() => { $('ld').style.display = 'none'; pinta(v); }, 500); }, 400); };
+    return;
+  }
   if (!location.pathname.endsWith('/saida')) {
-    document.body.innerHTML = `<div style="display:none">Saída Manual Prod.</div><div id=b><span>Buscar telas</span> Ctrl K</div>
+    document.body.innerHTML = `<div style="display:none">Saída Manual Prod.</div><div>Produto</div><div id=b><span>Buscar telas</span> Ctrl K</div>
       <div id=pal class=modal><input id=pi><div id=res></div></div><div id=tab></div>`;
     document.querySelector('#b span').onclick = () => { $('pal').classList.add('show'); setTimeout(() => $('pi').focus(), 200); };
     $('pi').oninput = () => { $('res').innerHTML = $('pi').value.length > 3 ? '<div><b><mark>Saída</mark> Manual Prod.</b><br>Movimentações</div>' : '';
+      if ($('pi').value === 'produto') { $('res').innerHTML = '<div><b>Grupo de <mark>Produto</mark></b><p>Cadastros › Produto › Grupo de Produto</p></div><div><b><mark>Produto</mark></b><p><span>Cadastros</span> › Produto › Produto</p></div>';
+        $('res').lastChild.onclick = () => { $('pal').classList.remove('show'); $('tab').innerHTML = `<a>Produto</a><iframe width=1200 height=800 src="/sisplan_web/produto${location.search}"></iframe>`; }; return; }
       const b = document.querySelector('#res b'); if (b) b.onclick = () => { $('pal').classList.remove('show');
         $('tab').innerHTML = `<a>Saída Manual Prod.</a><iframe width=1200 height=800 src="/sisplan_web/saida${location.search}"></iframe>`; }; };
     return;
@@ -29,7 +67,7 @@ addEventListener('DOMContentLoaded', () => {
     <div style="display:flex"><div><label>Quantidade</label><input id=qt value=1></div>
     <div><label>Código de barras <i></i></label><div><button id=btnMenosOuMais class="btn bg-danger" data-estorno=false>+</button><input id=barra placeholder=Barra></div></div></div>
     <div id=wrap><table><thead><tr>${['Codigo', 'Descrição', 'Cor', 'Desc. Cor', 'Tam', 'Qtde', 'Preço SPED', 'Lote', 'ID', 'Qualidade', 'Depósito'].map(x => `<th>${x}</th>`)
-      .join('')}</tr></thead><tbody id=tb></tbody></table><div id=pie></div></div><div id=m class=modal></div>
+      .join('')}</tr></thead><tbody id=tb></tbody></table><div id=pie></div></div><div id=pesquisaModal class=modal></div>
     <div id=sw class=swal2-popup style="display:none"><span></span><button>OK</button></div>`;
   $('tipo').value = '[001] - ACERTO';
   window.items = []; window.eventos = [];
@@ -41,13 +79,16 @@ addEventListener('DOMContentLoaded', () => {
     $('doc').onkeydown = ev => ev.preventDefault();
   }
   document.querySelectorAll('[data-x]').forEach(b => b.onclick = () => { $(b.dataset.x).value = ''; eventos.push('BASURERO'); });
-  document.querySelectorAll('[data-l]').forEach(b => b.onclick = ev => { if ((modo === 'persona' && !ev.isTrusted) || (modo === 'tarde' && performance.now() < 9000)) return; abre(b); });
+  document.querySelectorAll('[data-l]').forEach(b => b.onclick = ev => { if (cerrando || (modo === 'persona' && !ev.isTrusted) || (modo === 'tarde' && performance.now() < 9000)) return; abre(b); });
+  let cerrando = false;
   const abre = b => setTimeout(() => { let sel;
-    $('m').innerHTML = '<h5>Pesquisa de algo</h5><table>' + LUPAS[b.dataset.l].map(([c, d]) => raro ? `<div class=fila><div>${c}</div><div>${d}</div></div>` : `<tr><td>${c}</td><td>${d}</td></tr>`).join('') + '</table><button>Selecionar</button><button>x</button>';
-    $('m').classList.add('show');
-    $('m').querySelectorAll('tr, .fila').forEach(t => t.onclick = () => sel = t);
-    $('m').querySelector('button').onclick = () => { if (!sel || modo === 'sorda') return; $(b.dataset.l).value = `[${sel.children[0].textContent}] - ${sel.children[1].textContent}`;
-      setTimeout(() => $('m').classList.remove('show'), 300); }; }, 300);
+    $('pesquisaModal').innerHTML = '<h5>Pesquisa de algo</h5><table>' + LUPAS[b.dataset.l].map(([c, d]) => raro ? `<div class=fila><div>${c}</div><div>${d}</div></div>` : `<tr><td>${c}</td><td>${d}</td></tr>`).join('') + '</table><button>Selecionar</button><button>x</button>';
+    $('pesquisaModal').classList.add('show');
+    $('pesquisaModal').querySelectorAll('tr, .fila').forEach(t => t.onclick = () => sel = t);
+    $('pesquisaModal').querySelector('button').onclick = () => { if (!sel || modo === 'sorda') return; $(b.dataset.l).value = `[${sel.children[0].textContent}] - ${sel.children[1].textContent}`;
+      cerrando = true;  // como Bootstrap: pierde «show» enseguida, se ve un rato más y mientras tanto no se puede reabrir
+      const m = $('pesquisaModal'); m.classList.remove('show'); m.style.cssText = 'display:block;opacity:.5';
+      setTimeout(() => { m.style.cssText = ''; cerrando = false; }, modo === 'lento' ? 1500 : 400); }; }, 300);
   const error = t => { $('sw').style.display = 'block'; document.querySelector('#sw span').textContent = t; };
   document.querySelector('#sw button').onclick = () => $('sw').style.display = 'none';
   const cargar = () => setTimeout(() => { const p = CAT[$('barra').value], n = $('qt').value; eventos.push(`${$('barra').value}x${n}`);

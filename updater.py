@@ -16,7 +16,7 @@ import tempfile
 from version import REPO, __version__
 
 API = f"https://api.github.com/repos/{REPO}/releases/latest"
-NOMBRE_EXE = "ConsultaEkuatia.exe"
+NOMBRE_EXE = "RPA_NY_STORE.exe"
 
 
 def _tupla(v: str) -> tuple[int, ...]:

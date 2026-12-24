@@ -1,4 +1,4 @@
-"""Consulta e-Kuatia: aplicación de Windows (PyQt6).
+"""RPA NY STORE: aplicación de Windows (PyQt6).
 
 Ventana principal con dos procesos, cada uno en su propia ventana:
 - Automático: web service SIFEN con el certificado de la empresa (o una
@@ -15,9 +15,9 @@ import sys
 import threading
 
 from PyQt6.QtCore import QDate, QObject, Qt, QThread, QUrl, pyqtSignal
-from PyQt6.QtGui import QDesktopServices, QFont
+from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog, QFormLayout, QFrame,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog, QFormLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox,
     QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QSpinBox, QTableWidget,
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
@@ -25,30 +25,14 @@ from PyQt6.QtWidgets import (
 
 import facturas_core as core
 import tienda
+import sisplan_produto
 import sisplan_web
 import updater
+import tema
 from version import __version__
 
-NOMBRE = "Consulta e-Kuatia"
+NOMBRE = "RPA NY STORE"
 TITULO = f"{NOMBRE}  v{__version__}"
-
-ESTILO = """
-QWidget { font-family: 'Segoe UI'; font-size: 10pt; }
-QGroupBox { font-weight: 600; border: 1px solid #d0d7de; border-radius: 6px; margin-top: 10px; padding-top: 6px; }
-QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }
-QPushButton { padding: 6px 14px; border-radius: 5px; border: 1px solid #c4ccd4; background: #f6f8fa; }
-QPushButton:hover { background: #eef2f6; }
-QPushButton:disabled { color: #9aa4ae; }
-QPushButton#primario { background: #1f4e78; color: white; border: none; font-weight: 600; }
-QPushButton#primario:hover { background: #2a6299; }
-QPushButton#primario:disabled { background: #9db3c8; }
-QPushButton#grande { text-align: left; padding: 14px 18px; font-size: 12pt; font-weight: 600; }
-QLabel#titulo { font-size: 16pt; font-weight: 700; }
-QLabel#subtitulo { color: #57606a; }
-QLabel#estado { font-weight: 600; }
-QPlainTextEdit { font-family: Consolas; font-size: 9pt; background: #fbfcfd; }
-"""
-
 
 # =====================================================================
 #  Trabajo en segundo plano
@@ -66,64 +50,108 @@ class Trabajador(QObject):
         self.desde, self.hasta = desde, hasta
 
     def correr(self):
-        al_terminar = None
         try:
-            cdcs = core.leer_cdcs(self.v.csv.text())
-            self.log.emit(f"CDC encontrados en el CSV: {len(cdcs)}")
-            cdcs = cdcs[self.desde - 1:self.hasta]
-            if not cdcs:
-                raise ValueError("No hay CDC en el rango elegido.")
-            self.log.emit(f"Se procesarán: {len(cdcs)} (filas {self.desde} a {self.desde + len(cdcs) - 1})")
-            obtener, pausa, al_terminar = self.v.preparar(self, len(cdcs))
-            res = core.procesar(
-                cdcs, obtener, self.v.salida.text(),
-                progreso=lambda i, n, m: self.progreso.emit(i, n, m),
-                cancelado=self.v.cancelar.is_set, pausa=pausa,
-            )
-            self.fin.emit(res)
+            self.v.trabajar(self)
         except Exception as e:  # noqa: BLE001
             self.error.emit(str(e))
-        finally:
-            if al_terminar:
-                al_terminar()
+
+
+class _SenalesEmergente(QObject):
+    pregunta = pyqtSignal(str, object)
+    retirar = pyqtSignal()
+
+
+class Emergentes:
+    """Preguntas del robot en una ventana emergente, siempre encima del navegador. Se piden desde el hilo de trabajo."""
+
+    def armar_emergentes(self):
+        self._respondido = threading.Event()
+        self._respuesta = 0
+        self._emergente: QMessageBox | None = None
+        self.emergentes = _SenalesEmergente()
+        self.emergentes.pregunta.connect(self._preguntar)
+        self.emergentes.retirar.connect(self._retirar_emergente)
+
+    def _pedir(self, texto, opciones, cerrado=lambda: False) -> int:
+        """Devuelve el número de la opción tocada. Se detiene si la persona cancela o cierra el navegador."""
+        self._respondido.clear()
+        self.emergentes.pregunta.emit(texto, opciones)
+        while not self._respondido.wait(0.4):
+            motivo = "Detenido por ti." if self.cancelar.is_set() else "Se cerró el navegador." if cerrado() else ""
+            if motivo:
+                self.emergentes.retirar.emit()
+                raise core.DetenerProceso(motivo)
+        return self._respuesta
+
+    def _confirmar_sesion(self, robot, nueva: bool, avisar, accion: str):
+        """Espera a que la persona inicie sesión y confirme. Si ya estaba adentro, seguir alcanza como confirmación."""
+        texto = f"Inicia sesión en Sisplan.\n\nCuando hayas entrado, confirma y el robot {accion}."
+        previo = ""
+        while nueva or not robot.sesion_iniciada():
+            avisar("Esperando tu confirmación en la ventana emergente.")
+            if self._pedir(previo + texto, ["Confirmar automatización", "Detener"], robot.cerrado) != 0:
+                raise core.DetenerProceso("Detenido por ti.")
+            nueva, previo = False, "Sisplan todavía está en la pantalla de inicio de sesión.\n\n"
+
+    def _preguntar(self, texto, opciones):
+        # sin ventana madre: así sigue a la vista aunque la app esté minimizada
+        self._emergente = m = QMessageBox()
+        m.setWindowTitle(NOMBRE)
+        m.setIcon(QMessageBox.Icon.Question)
+        m.setText(texto)
+        m.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
+        botones = [m.addButton(o, QMessageBox.ButtonRole.ActionRole) for o in opciones]
+        botones[0].setObjectName("primario")
+        botones[0].style().unpolish(botones[0])  # para que tome el estilo del botón principal
+        botones[0].style().polish(botones[0])
+        m.setEscapeButton(botones[-1])
+        m.show()
+        # abajo a la derecha, para no tapar el inicio de sesión
+        zona = self.screen().availableGeometry()
+        m.move(zona.right() - m.frameGeometry().width() - 24, zona.bottom() - m.frameGeometry().height() - 24)
+        QApplication.beep()
+        m.exec()
+        self._respuesta = botones.index(m.clickedButton()) if m.clickedButton() in botones else len(opciones) - 1
+        self._emergente = None
+        self._respondido.set()
+
+    def _retirar_emergente(self):
+        if self._emergente is not None:
+            self._emergente.reject()
 
 
 # =====================================================================
 #  Base común de las dos ventanas de proceso
 # =====================================================================
-class VentanaProceso(QMainWindow):
+class VentanaProceso(Emergentes, QMainWindow):
     titulo = ""
     descripcion = ""
     nombre_excel = "reporte_facturas.xlsx"
+    rotulo_archivo = "CSV con CDC:"
+    ayuda_archivo = "Elige el CSV de ventas con los CDC"
+    filtro_archivo = "CSV (*.csv);;Todos (*.*)"
+    unidad = "fila"
 
     def __init__(self, principal: "Principal"):
         super().__init__()
         self.principal = principal
         self.setWindowTitle(f"{self.titulo} — {NOMBRE}")
-        self.resize(820, 740)
+        tema.tamano(self, 820, 740)
         self.cancelar = threading.Event()
         self.hilo: QThread | None = None
         self.trabajador: Trabajador | None = None
+        self.armar_emergentes()
 
         central = QWidget()
         self.setCentralWidget(central)
-        lay = QVBoxLayout(central)
-        lay.setContentsMargins(16, 14, 16, 14)
-
-        t = QLabel(self.titulo)
-        t.setObjectName("titulo")
-        d = QLabel(self.descripcion)
-        d.setObjectName("subtitulo")
-        d.setWordWrap(True)
-        lay.addWidget(t)
-        lay.addWidget(d)
+        lay = tema.armar(central, self.titulo, self.descripcion)
 
         # Archivos
         g = QGroupBox("Archivos")
         f = QFormLayout(g)
         self.csv = QLineEdit()
-        self.csv.setPlaceholderText("Elige el CSV de ventas con los CDC")
-        f.addRow("CSV con CDC:", self._con_boton(self.csv, self._elegir_csv))
+        self.csv.setPlaceholderText(self.ayuda_archivo)
+        f.addRow(self.rotulo_archivo, self._con_boton(self.csv, self._elegir_csv))
         self.salida = QLineEdit(os.path.join(os.path.expanduser("~"), "Documents", self.nombre_excel))
         f.addRow("Guardar Excel en:", self._con_boton(self.salida, self._elegir_salida))
         lay.addWidget(g)
@@ -131,17 +159,17 @@ class VentanaProceso(QMainWindow):
         self.armar_opciones(lay)
 
         # Rango
-        g = QGroupBox("Rango (opcional, para probar con pocas)")
+        g = QGroupBox("Rango (opcional, para hacer una prueba)")
         h = QHBoxLayout(g)
         self.desde = QSpinBox()
         self.desde.setRange(1, 1_000_000)
         self.hasta = QSpinBox()
         self.hasta.setRange(0, 1_000_000)
         self.hasta.setSpecialValueText("hasta el final")
-        h.addWidget(QLabel("Desde fila:"))
+        h.addWidget(QLabel(f"Desde {self.unidad}:"))
         h.addWidget(self.desde)
         h.addSpacing(16)
-        h.addWidget(QLabel("Hasta fila:"))
+        h.addWidget(QLabel(f"Hasta {self.unidad}:"))
         h.addWidget(self.hasta)
         h.addStretch()
         lay.addWidget(g)
@@ -188,7 +216,7 @@ class VentanaProceso(QMainWindow):
         return w
 
     def _elegir_csv(self):
-        r, _ = QFileDialog.getOpenFileName(self, "Elige el CSV con los CDC", "", "CSV (*.csv);;Todos (*.*)")
+        r, _ = QFileDialog.getOpenFileName(self, self.ayuda_archivo, "", self.filtro_archivo)
         if r:
             self.csv.setText(r)
 
@@ -205,6 +233,26 @@ class VentanaProceso(QMainWindow):
 
     def validar_opciones(self):  # lanza ValueError si falta algo
         pass
+
+    def trabajar(self, t: Trabajador):
+        """En el hilo de trabajo: hace todo el proceso y emite t.fin."""
+        al_terminar = None
+        try:
+            cdcs = core.leer_cdcs(self.csv.text())
+            t.log.emit(f"CDC encontrados en el CSV: {len(cdcs)}")
+            cdcs = cdcs[t.desde - 1:t.hasta]
+            if not cdcs:
+                raise ValueError("No hay CDC en el rango elegido.")
+            t.log.emit(f"Se procesarán: {len(cdcs)} (filas {t.desde} a {t.desde + len(cdcs) - 1})")
+            obtener, pausa, al_terminar = self.preparar(t, len(cdcs))
+            t.fin.emit(core.procesar(cdcs, obtener, self.salida.text(), progreso=t.progreso.emit,
+                                     cancelado=self.cancelar.is_set, pausa=pausa))
+        finally:
+            if al_terminar:
+                al_terminar()
+
+    def resumen(self, r) -> str:
+        return f"Terminado. Con ítems: {r['ok']} · Sin ítems: {r['sin_items']} · Errores: {r['error']}"
 
     def preparar(self, trabajador: Trabajador, total: int):
         """En el hilo de trabajo: devuelve (obtener, pausa, al_terminar)."""
@@ -262,8 +310,8 @@ class VentanaProceso(QMainWindow):
         self._log(m)
 
     def _fin(self, r):
-        resumen = f"Terminado. Con ítems: {r['ok']} · Sin ítems: {r['sin_items']} · Errores: {r['error']}"
-        self.estado.setText(resumen)
+        resumen = self.resumen(r)
+        self.estado.setText(resumen.split("\n")[0])
         self._log(resumen + f"\nExcel: {self.salida.text()}")
         self._terminar(True)
         QMessageBox.information(self, NOMBRE, resumen)
@@ -370,14 +418,14 @@ class VentanaAutomatica(VentanaProceso):
             d = core.describir_certificado(cert)
         except Exception as e:  # noqa: BLE001
             self.info_cert.setText("✗ " + str(e))
-            self.info_cert.setStyleSheet("color: #b42318")
+            self.info_cert.setStyleSheet("color: #d7192b")
             QMessageBox.warning(self, NOMBRE, str(e))
             return
         estado = "VENCIDO" if d["vencido"] else "vigente"
         texto = (f"✓ Titular: {d['titular']}" + (f" ({d['serie_titular']})" if d["serie_titular"] else "")
                  + f" · Emisor: {d['emisor']} · Vence: {d['vence']} ({estado})")
         self.info_cert.setText(texto)
-        self.info_cert.setStyleSheet("color: #b42318" if d["vencido"] else "color: #1a7f37")
+        self.info_cert.setStyleSheet("color: #d7192b" if d["vencido"] else "color: #1e7d3a")
 
     def _elegir_carpeta(self):
         r = QFileDialog.getExistingDirectory(self, "Carpeta con los XML")
@@ -441,6 +489,19 @@ class VentanaSemiautomatica(VentanaProceso):
             avisar=trabajador.estado.emit,
             cancelado=self.cancelar.is_set,
         )
+        try:
+            driver.get(ekuatia_web.URL_CONSULTA)
+            trabajador.estado.emit("Esperando tu confirmación en la ventana emergente.")
+            if self._pedir("Se abrió e-Kuatia. Cuando la página esté lista, confirma y el robot empieza a escribir los CDC.\n\n"
+                           "Tú solo resuelves el CAPTCHA de cada factura.", ["Confirmar automatización", "Detener"],
+                           lambda: ekuatia_web.cerrado(driver)) != 0:
+                raise core.DetenerProceso("Detenido por ti.")
+        except Exception as e:
+            cerrada = ekuatia_web.cerrado(driver)
+            consulta.cerrar()
+            if cerrada and not isinstance(e, core.DetenerProceso):
+                raise core.DetenerProceso("Se cerró el navegador.") from e
+            raise
         contador = {"n": 0}
 
         def obtener(cdc):
@@ -556,7 +617,7 @@ class VentanaTiendas(QMainWindow):
         super().__init__()
         self.principal = principal
         self.setWindowTitle(f"{self.titulo} — {NOMBRE}")
-        self.resize(940, 860)
+        tema.tamano(self, 940, 860)
         self.cancelar = threading.Event()  # la ventana principal lo marca al cerrar todo
         self.hilo: threading.Thread | None = None
         self.facturas: list = []
@@ -573,15 +634,7 @@ class VentanaTiendas(QMainWindow):
 
         central = QWidget()
         self.setCentralWidget(central)
-        lay = QVBoxLayout(central)
-        lay.setContentsMargins(16, 14, 16, 14)
-        t = QLabel(self.titulo)
-        t.setObjectName("titulo")
-        d = QLabel(self.descripcion)
-        d.setObjectName("subtitulo")
-        d.setWordWrap(True)
-        lay.addWidget(t)
-        lay.addWidget(d)
+        lay = tema.armar(central, self.titulo, self.descripcion)
 
         g = QGroupBox("Tiendas")
         f = QFormLayout(g)
@@ -1419,8 +1472,6 @@ class _SenalesSisplan(QObject):
     log = pyqtSignal(str)
     estado = pyqtSignal(str)
     progreso = pyqtSignal(int, int)
-    sesion = pyqtSignal()
-    pregunta = pyqtSignal(str, object)
     fin = pyqtSignal(str)
     error = pyqtSignal(str)
 
@@ -1504,7 +1555,7 @@ class DialogoTalles(QDialog):
         self.accept()
 
 
-class VentanaSisplan(QMainWindow):
+class VentanaSisplan(Emergentes, QMainWindow):
     titulo = "Salida de inventario (Sisplan)"
     descripcion = ("RPA: carga en Sisplan Web la salida manual de una tienda, con la cantidad y el código de barras de cada "
                    "talle. Tú inicias sesión y confirmas. El robot no guarda: al final revisas la lista y tocas «Gravar».")
@@ -1513,11 +1564,9 @@ class VentanaSisplan(QMainWindow):
         super().__init__()
         self.principal = principal
         self.setWindowTitle(f"{self.titulo} — {NOMBRE}")
-        self.resize(820, 780)
+        tema.tamano(self, 920, 800)
         self.cancelar = threading.Event()
-        self.confirmado = threading.Event()
-        self._respondido = threading.Event()
-        self._respuesta = 0
+        self.armar_emergentes()
         self.hilo: threading.Thread | None = None
         self.robot = None
         self.filas: list = []      # seguras + las que eligió la persona
@@ -1528,22 +1577,12 @@ class VentanaSisplan(QMainWindow):
         s.log.connect(lambda m: self.log.appendPlainText(m))
         s.estado.connect(lambda m: self.estado.setText(m))
         s.progreso.connect(self._progreso)
-        s.sesion.connect(lambda: self.b_confirmar.setEnabled(True))
-        s.pregunta.connect(self._preguntar)
         s.fin.connect(self._fin)
         s.error.connect(self._error)
 
         central = QWidget()
         self.setCentralWidget(central)
-        lay = QVBoxLayout(central)
-        lay.setContentsMargins(16, 14, 16, 14)
-        t = QLabel(self.titulo)
-        t.setObjectName("titulo")
-        d = QLabel(self.descripcion)
-        d.setObjectName("subtitulo")
-        d.setWordWrap(True)
-        lay.addWidget(t)
-        lay.addWidget(d)
+        lay = tema.armar(central, self.titulo, self.descripcion)
 
         self.g_datos = QGroupBox("Datos de la salida")
         f = QFormLayout(self.g_datos)
@@ -1594,19 +1633,15 @@ class VentanaSisplan(QMainWindow):
         self.b_abrir = QPushButton("1. Abrir Sisplan")
         self.b_abrir.setObjectName("primario")
         self.b_abrir.clicked.connect(self._iniciar)
-        self.b_confirmar = QPushButton("2. Ya inicié sesión: confirmar automatización")
-        self.b_confirmar.setObjectName("primario")
-        self.b_confirmar.setEnabled(False)
-        self.b_confirmar.clicked.connect(self._confirmar)
         self.b_detener = QPushButton("■  Detener")
         self.b_detener.setEnabled(False)
         self.b_detener.clicked.connect(self._detener)
-        for b in (self.b_abrir, self.b_confirmar, self.b_detener):
+        for b in (self.b_abrir, self.b_detener):
             h.addWidget(b)
         h.addStretch()
         lay.addLayout(h)
         h = QHBoxLayout()
-        self.b_guarde = QPushButton("3. Ya guardé en Sisplan")
+        self.b_guarde = QPushButton("2. Ya guardé en Sisplan")
         self.b_guarde.clicked.connect(lambda: self._cerrar_carga(True))
         self.b_descarte = QPushButton("No guardé: descartar esta carga")
         self.b_descarte.clicked.connect(lambda: self._cerrar_carga(False))
@@ -1642,7 +1677,7 @@ class VentanaSisplan(QMainWindow):
 
     def cargar_excel(self, ruta):
         if self.registro and self.registro.sin_confirmar():
-            QMessageBox.warning(self, NOMBRE, "Primero dime si guardaste en Sisplan la carga anterior (botones del paso 3).")
+            QMessageBox.warning(self, NOMBRE, "Primero dime si guardaste en Sisplan la carga anterior (botones del paso 2).")
             return
         self.excel.clear()
         self.filas, self.seguras, self.dudas, self.registro = [], [], [], None
@@ -1668,7 +1703,7 @@ class VentanaSisplan(QMainWindow):
         if registro.sin_confirmar():
             QMessageBox.warning(self, NOMBRE, f"La última vez quedaron {registro.sin_confirmar()} fila(s) cargadas en Sisplan "
                                               "sin confirmar. Fíjate en Sisplan si esa salida se guardó y toca el botón que "
-                                              "corresponda en el paso 3.")
+                                              "corresponda en el paso 2.")
 
     def _aplicar_azar(self):
         if self.azar.isChecked():
@@ -1723,8 +1758,6 @@ class VentanaSisplan(QMainWindow):
         self.b_abrir.setEnabled(not ocupada and bool(self.filas) and (not pendiente or self.robot is not None))
         self.b_abrir.setText("Seguir cargando" if self.robot is not None else "1. Abrir Sisplan")
         self.b_detener.setEnabled(ocupada)
-        if not ocupada:
-            self.b_confirmar.setEnabled(False)
         self.b_guarde.setEnabled(pendiente and not ocupada)
         self.b_descarte.setEnabled(pendiente and not ocupada)
         firmes = self.registro.unidades_firmes() if self.registro else set()
@@ -1742,8 +1775,21 @@ class VentanaSisplan(QMainWindow):
             self._botones()
             if self.registro.sin_confirmar():
                 QMessageBox.warning(self, NOMBRE, "Se cerró el navegador. Fíjate si la salida se guardó y usa los botones del "
-                                                  "paso 3 antes de empezar otra.")
+                                                  "paso 2 antes de empezar otra.")
                 return
+        otra = next((v for v in self.principal.ventanas.values()
+                     if isinstance(v, VentanaSisplan) and v is not self and v.sin_guardar()), None)
+        if otra:
+            QMessageBox.warning(self, NOMBRE, f"Primero termina la salida que está abierta en «{otra.titulo}».")
+            return
+        # la otra ventana pudo cargar filas de este mismo Excel
+        self.registro.recargar()
+        self.filas = self.seguras + self.registro.elegidas()
+        self._resumen()
+        if self.robot is None and self.registro.sin_confirmar():
+            self._botones()
+            QMessageBox.warning(self, NOMBRE, "Hay filas de este Excel cargadas sin confirmar. Usa los botones del paso 2.")
+            return
         doc = self.documento.text().strip()
         if not doc:
             QMessageBox.warning(self, NOMBRE, "Escribe el número de documento.")
@@ -1763,7 +1809,6 @@ class VentanaSisplan(QMainWindow):
             filas = filas[:self.maximo.value()]
         cab = sisplan_web.Cabecera(doc, filas[0].deposito, self.tipo.currentData(), fecha=self.fecha.date().toPyDate())
         self.cancelar.clear()
-        self.confirmado.clear()
         self.barra.setMaximum(len(filas))
         self.barra.setValue(0)
         self.hilo = threading.Thread(target=self._tarea, daemon=True,
@@ -1774,6 +1819,7 @@ class VentanaSisplan(QMainWindow):
     def _tarea(self, filas, cab, navegador):
         """En el hilo de trabajo."""
         s = self.senales
+        nueva = False
         try:
             if self.robot is None:
                 import ekuatia_web
@@ -1782,19 +1828,8 @@ class VentanaSisplan(QMainWindow):
                 self.robot = sisplan_web.SalidaManual(ekuatia_web.abrir_navegador(navegador), self._pedir, s.estado.emit,
                                                       self.cancelar.is_set)
                 self.robot.abrir_login()
-            s.estado.emit("Inicia sesión en Sisplan y después toca «Ya inicié sesión: confirmar automatización».")
-            s.sesion.emit()
-            while True:
-                while not self.confirmado.wait(0.3):
-                    if self.cancelar.is_set():
-                        raise sisplan_web.Detenido("Detenido por ti.")
-                    if self.robot.cerrado():
-                        raise sisplan_web.Detenido("Se cerró el navegador.")
-                if self.robot.sesion_iniciada():
-                    break
-                self.confirmado.clear()
-                s.estado.emit("Sisplan todavía está en la pantalla de inicio de sesión. Entra y vuelve a confirmar.")
-                s.sesion.emit()
+                nueva = True
+            self._confirmar_sesion(self.robot, nueva, s.estado.emit, "empieza la carga")
             self.robot.abrir_pantalla()
             en_lista, esperadas = self.robot.lista()["total"], self.registro.sin_confirmar()
             if en_lista != esperadas and self._pedir(
@@ -1810,7 +1845,7 @@ class VentanaSisplan(QMainWindow):
                 if self.cancelar.is_set():
                     raise sisplan_web.Detenido("Detenido por ti.")
             s.fin.emit("")
-        except sisplan_web.Detenido as e:
+        except (sisplan_web.Detenido, core.DetenerProceso) as e:
             s.fin.emit(str(e) + self._diagnostico(str(e)))
         except Exception as e:  # noqa: BLE001
             s.error.emit(str(e).split("\n")[0][:400] + self._diagnostico("error"))
@@ -1832,31 +1867,6 @@ class VentanaSisplan(QMainWindow):
             return
         self.log.appendPlainText(f"Diagnóstico guardado en {ruta}")
         QDesktopServices.openUrl(QUrl.fromLocalFile(ruta))
-
-    def _pedir(self, texto, opciones) -> int:
-        """Desde el hilo de trabajo: muestra la pregunta en la ventana y espera la respuesta."""
-        self._respondido.clear()
-        self.senales.pregunta.emit(texto, opciones)
-        while not self._respondido.wait(0.2):
-            if self.cancelar.is_set():
-                raise sisplan_web.Detenido("Detenido por ti.")
-        return self._respuesta
-
-    def _preguntar(self, texto, opciones):
-        m = QMessageBox(self)
-        m.setWindowTitle(NOMBRE)
-        m.setIcon(QMessageBox.Icon.Question)
-        m.setText(texto)
-        m.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
-        botones = [m.addButton(o, QMessageBox.ButtonRole.ActionRole) for o in opciones]
-        m.setEscapeButton(botones[-1])
-        m.exec()
-        self._respuesta = botones.index(m.clickedButton()) if m.clickedButton() in botones else len(opciones) - 1
-        self._respondido.set()
-
-    def _confirmar(self):
-        self.b_confirmar.setEnabled(False)
-        self.confirmado.set()
 
     def _detener(self):
         self.cancelar.set()
@@ -1939,46 +1949,135 @@ class VentanaSisplan(QMainWindow):
         ev.accept()
 
 
+class VentanaBarras(VentanaProceso):
+    titulo = "Cargar códigos de barras (Sisplan)"
+    descripcion = ("RPA: busca cada producto del pedido en Cadastros › Produto, abre «Gera Barras», escribe en BARRACLI el código "
+                   "de cada talle y toca «Confirmar». Lo que no coincide no se guarda y te lo avisa al final.")
+    nombre_excel = "codigos_de_barras_resultado.xlsx"
+    rotulo_archivo = "Excel del pedido:"
+    ayuda_archivo = "Excel con Coditm, CoditmalternativoCT y Codtal"
+    filtro_archivo = "Excel o CSV (*.xlsx *.xls *.xlsm *.csv *.txt)"
+    unidad = "producto"
+
+    def armar_opciones(self, lay):
+        g = QGroupBox("Opciones")
+        f = QFormLayout(g)
+        self.navegador = ComboSinRueda()
+        self.navegador.addItems(["Edge", "Chrome"])
+        f.addRow("Navegador:", self.navegador)
+        self.revisar = QCheckBox("Mostrarme el primer producto antes de tocar «Confirmar»")
+        self.revisar.setChecked(True)
+        f.addRow("", self.revisar)
+        lay.addWidget(g)
+        self.pedido: list = []
+        self._leido = ""
+        self.csv.textChanged.connect(self._leer_pedido)
+
+    def _leer_pedido(self):
+        ruta = self.csv.text()
+        self.pedido, self._leido, self._motivo = [], "", ""
+        if not os.path.isfile(ruta):
+            return
+        try:
+            self.pedido = sisplan_produto.leer_pedido(ruta)
+        except Exception as e:  # noqa: BLE001
+            self._motivo = str(e)[:300]
+            self.estado.setText(f"No pude leer el pedido: {self._motivo}")
+            return
+        self._leido = ruta
+        con = sum(bool(p.avisos) for p in self.pedido)
+        self.estado.setText(f"{len(self.pedido)} productos y {sum(len(p.talles) for p in self.pedido)} códigos de barras."
+                            + (f" {con} producto(s) con problemas en el Excel: no se cargan." if con else ""))
+
+    def validar_opciones(self):
+        if self._leido != self.csv.text() or not self.pedido:
+            raise ValueError("No pude leer el pedido. " + getattr(self, "_motivo", ""))
+        if os.path.abspath(self.salida.text()) == os.path.abspath(self.csv.text()):
+            raise ValueError("El resultado no puede guardarse encima del pedido.")
+        self._navegador, self._revisar = self.navegador.currentText(), self.revisar.isChecked()
+
+    def trabajar(self, t):
+        import ekuatia_web
+
+        lista = self.pedido[t.desde - 1:t.hasta]
+        if not lista:
+            raise ValueError("No hay productos en el rango elegido.")
+        carpeta = os.path.dirname(os.path.abspath(self.salida.text()))
+        t.log.emit(f"Productos a cargar: {len(lista)}")
+        t.estado.emit("Abriendo el navegador…")
+        robot = sisplan_produto.CargaBarras(ekuatia_web.abrir_navegador(self._navegador), self._pedir, t.estado.emit,
+                                            self.cancelar.is_set)
+        res, seguidos, revisar = [], 0, self._revisar
+        try:
+            robot.abrir_login()
+            self._confirmar_sesion(robot, True, t.estado.emit, "empieza a cargar los códigos de barras")
+            robot.abrir_pantalla()
+            for n, p in enumerate(lista, 1):
+                try:
+                    estado, detalle = robot.cargar_producto(p, revisar)
+                    seguidos = 0
+                except (sisplan_web.Detenido, core.DetenerProceso):
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    if robot.cerrado():
+                        raise core.DetenerProceso("Se cerró el navegador.") from e
+                    estado, detalle = "Error", str(e).split("\n")[0][:300]
+                    seguidos += 1
+                    if seguidos == 1:
+                        t.log.emit("Captura para ajustar el robot: " + robot.diagnostico(carpeta))
+                revisar = revisar and estado != "Cargado"
+                res.append((p, estado, detalle))
+                t.progreso.emit(n, len(lista), f"{p.codigo}: {estado}" + (f" ({detalle})" if detalle else ""))
+                if n % 5 == 0:
+                    sisplan_produto.escribir(self.salida.text(), res)
+                if seguidos == 3:
+                    raise RuntimeError("Fallaron tres productos seguidos, así que me detuve. Mándame la carpeta "
+                                       "«diagnostico_sisplan_…» que quedó junto al resultado.")
+        except Exception as e:
+            aviso = str(e).split("\n")[0][:400]
+            if res:
+                sisplan_produto.escribir(self.salida.text(), res)
+                aviso += f"\n\nEl resultado de los {len(res)} productos ya vistos quedó en: {self.salida.text()}"
+            raise RuntimeError(aviso) from e
+        finally:
+            robot.cerrar()
+        sisplan_produto.escribir(self.salida.text(), res)
+        t.fin.emit({"ok": sum(e == "Cargado" for _, e, _ in res), "ya": sum(e == "Ya estaba" for _, e, _ in res),
+                    "mal": [f"{p.codigo}: {e}" + (f", {d}" if d else "") for p, e, d in res if e not in ("Cargado", "Ya estaba")]})
+
+    def resumen(self, r):
+        texto = f"Terminado. Cargados: {r['ok']} · Ya estaban: {r['ya']} · No se cargaron: {len(r['mal'])}"
+        if r["mal"]:
+            texto += "\n\nPara revisar:\n" + "\n".join("• " + m[:140] for m in r["mal"][:8])
+            if len(r["mal"]) > 8:
+                texto += f"\n… y {len(r['mal']) - 8} más"
+            texto += "\n\nEstá todo en la hoja «Para revisar» del Excel."
+        return texto
+
+
 class Principal(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(TITULO)
-        self.setFixedSize(620, 590)
+        self.setFixedSize(700, 640)
         self.ventanas: dict[type, QMainWindow] = {}
 
         central = QWidget()
         self.setCentralWidget(central)
-        lay = QVBoxLayout(central)
-        lay.setContentsMargins(24, 20, 24, 16)
-        t = QLabel(NOMBRE)
-        t.setObjectName("titulo")
-        s = QLabel("Reporte en Excel de los ítems de las facturas electrónicas a partir del CSV de CDC.")
-        s.setObjectName("subtitulo")
-        s.setWordWrap(True)
-        lay.addWidget(t)
-        lay.addWidget(s)
-        lay.addSpacing(10)
+        lay = tema.armar(central, NOMBRE, "Facturas de SIFEN, separación por tienda y salida de inventario en Sisplan.")
 
         for clase, detalle in (
             (VentanaAutomatica, "Web service SIFEN con el certificado de la empresa. Sin intervención."),
             (VentanaSemiautomatica, "RPA en el navegador sobre e-Kuatia. Tú resuelves el CAPTCHA de cada factura."),
             (VentanaTiendas, "Aprende qué vende cada tienda y separa las facturas por tienda para la salida de inventario."),
             (VentanaSisplan, "RPA que carga en Sisplan Web la salida manual de cada tienda. Tú inicias sesión y guardas."),
+            (VentanaBarras, "RPA que carga en cada producto el código de barras de cada talle, a partir del pedido."),
         ):
-            b = QPushButton(clase.titulo)
-            b.setObjectName("grande")
-            b.clicked.connect(lambda _=False, c=clase: self.abrir(c))
-            d = QLabel(detalle)
-            d.setObjectName("subtitulo")
+            b = tema.Opcion(clase.titulo, detalle)
+            b.clicked.connect(lambda c=clase: self.abrir(c))
             lay.addWidget(b)
-            lay.addWidget(d)
-            lay.addSpacing(8)
 
         lay.addStretch()
-        linea = QFrame()
-        linea.setFrameShape(QFrame.Shape.HLine)
-        linea.setStyleSheet("color: #d0d7de")
-        lay.addWidget(linea)
         pie = QHBoxLayout()
         self.l_version = QLabel(f"Versión {__version__}")
         self.l_version.setObjectName("subtitulo")
@@ -2070,9 +2169,7 @@ class Principal(QMainWindow):
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName(NOMBRE)
-    app.setStyle("Fusion")
-    app.setStyleSheet(ESTILO)
-    app.setFont(QFont("Segoe UI", 10))
+    tema.aplicar(app)
     w = Principal()
     w.show()
     sys.exit(app.exec())

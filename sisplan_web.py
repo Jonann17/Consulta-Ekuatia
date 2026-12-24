@@ -256,6 +256,11 @@ class Registro:
                                         "cantidad": f.cantidad, "hora": datetime.now().isoformat(timespec="seconds")}
         self._escribir()
 
+    def recargar(self):
+        """Lo que haya guardado la otra ventana con este mismo Excel."""
+        if self.ruta.exists():
+            self.datos = json.loads(self.ruta.read_text(encoding="utf-8"))
+
     def _escribir(self):
         self.carpeta.mkdir(parents=True, exist_ok=True)
         tmp = self.ruta.with_suffix(".tmp")
@@ -585,20 +590,24 @@ class SalidaManual:
         return not self.d.current_url.split("?")[0].rstrip("/").endswith("/login")
 
     def abrir_pantalla(self):
+        self._abrir(PANTALLA, "SAIDA", lambda: self._buscar(JS_CAMPO, "Código de barras", "Barra") and self._buscar(JS_LISTA),
+                    f"Movimentações › Produto › {PANTALLA}")
+
+    def _abrir(self, nombre: str, busqueda: str, en_pantalla, ruta: str, js_opcion: str = JS_TEXTO):
+        """Abre una pantalla con «Buscar telas». Si no puede, se lo pide a la persona."""
         from selenium.common.exceptions import WebDriverException
         from selenium.webdriver.common.keys import Keys
 
-        en_pantalla = lambda: self._buscar(JS_CAMPO, "Código de barras", "Barra") and self._buscar(JS_LISTA)  # noqa: E731
         if en_pantalla():
             return
-        self.avisar(f"Abriendo «{PANTALLA}»…")
+        self.avisar(f"Abriendo «{nombre}»…")
         try:
             buscador = self._buscar(JS_TEXTO, "Buscar telas")
             if buscador:
                 self._clic(buscador)
                 time.sleep(0.8)
-                self.d.switch_to.active_element.send_keys("SAIDA")
-                opcion = self._esperar(lambda: self._buscar(JS_TEXTO, PANTALLA), 6)
+                self.d.switch_to.active_element.send_keys(busqueda)
+                opcion = self._esperar(lambda: self._buscar(js_opcion, nombre), 6)
                 if opcion:
                     self._clic(opcion)
                 else:
@@ -607,10 +616,11 @@ class SalidaManual:
             pass  # se le pide a la persona
         if self._esperar(en_pantalla, 20):
             return
-        self.preguntar(f"No pude abrir la pantalla. Ábrela tú en Sisplan (Movimentações › Produto › {PANTALLA}) y "
-                       "toca «Ya está abierta».", ["Ya está abierta"])
+        if self.preguntar(f"No pude abrir la pantalla. Ábrela tú en Sisplan ({ruta}) y toca «Ya está abierta».",
+                          ["Ya está abierta", "Detener"]) != 0:
+            raise Detenido("Detenido por ti.")
         if not self._esperar(en_pantalla):
-            raise Detenido(f"No reconozco la pantalla «{PANTALLA}»: no encontré el campo «Código de barras» o la lista.")
+            raise Detenido(f"No reconozco la pantalla «{nombre}» de Sisplan.")
 
     # ----------------------------------------------------------- cabecera
     def _abrir_lupa(self, rotulo: str, codigo: str):
@@ -633,7 +643,9 @@ class SalidaManual:
         lista = lambda: self._buscar(JS_PESQUISA, codigo)  # noqa: E731
         abierta = lambda: lista() or self._buscar(JS_VENTANA)  # noqa: E731
         for nombre, abrir in (("teclado", teclado), ("clic", self._clic), ("jquery", jquery), ("teclado", teclado)):
-            self._esperar(lambda: not self._buscar(JS_AVISO), 5)  # con «Carregando…» en pantalla la lupa no responde
+            # Con «Carregando…» o con la ventana de la lupa anterior todavía cerrándose, la lupa no responde.
+            self._esperar(lambda: not self._buscar(JS_AVISO) and not self._buscar(JS_VENTANA), 8)
+            time.sleep(0.3)
             lupa = self._buscar(JS_LUPA, rotulo, rotulo)
             if not lupa:
                 break
@@ -647,7 +659,11 @@ class SalidaManual:
             ok = self._esperar(abierta, 4)
             self.traza.append(f"{rotulo}: {nombre} {'abrió la ventana' if ok else 'no hizo nada'}")
             if ok:
-                return self._esperar(lista)
+                # si la ventana se cierra sin mostrar la opción, se intenta de nuevo
+                par = self._esperar(lambda: lista() or (not self._buscar(JS_VENTANA) and "cerrada"))
+                if par != "cerrada":
+                    return par
+                self.traza.append(f"{rotulo}: la ventana se cerró sola")
         self.avisar(f"No pude abrir la lupa de «{rotulo}». Tócala tú en Sisplan: el robot elige «{codigo}» y sigue.")
         return self._esperar(lista, 60)
 
@@ -670,7 +686,7 @@ class SalidaManual:
                 self._clic(par[1])
                 problema = "la opción no quedó en el campo"
                 if self._esperar(listo):
-                    self._esperar(lambda: not self._buscar(JS_AVISO), 5)
+                    self._esperar(lambda: not self._buscar(JS_AVISO) and not self._buscar(JS_VENTANA), 5)
                     return
         if self.preguntar(f"No pude elegir «{opcion}» en «{rotulo}»: {problema}.\n\nElígela tú en Sisplan con la lupa y toca "
                           "«Ya la elegí».", ["Ya la elegí", "Detener"]) != 0 or not listo():
