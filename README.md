@@ -1,10 +1,10 @@
-# Consulta e-Kuatia
+# RPA NY STORE
 
 App de Windows que toma el CSV de ventas con los **CDC** de las facturas electrónicas, obtiene el XML de cada una y genera un **Excel** con el detalle por ítem: código de producto, descripción, cantidad, precio unitario y total.
 
 ## Descargar e instalar
 
-1. Entra a **[Releases](../../releases/latest)** y descarga `ConsultaEkuatia.exe`.
+1. Entra a **[Releases](../../releases/latest)** y descarga `RPA_NY_STORE.exe`.
 2. Ábrelo con doble clic. No necesita Python ni instalación.
    Windows SmartScreen puede avisar "aplicación no reconocida": elige *Más información → Ejecutar de todas formas*. Aparece porque el .exe no está firmado.
 
@@ -63,10 +63,12 @@ Carga la hoja *Código de barras* de una tienda en *Movimentações › Produto 
 
 La app recuerda qué filas ya se cargaron, para no descontarlas dos veces si se corta, y avisa si una factura ya se cargó desde otro Excel. Empieza con 1 fila. Si no reconoce la pantalla, guarda una captura y el HTML junto al Excel; pueden tener datos de la empresa.
 
-### Buscar productos en Sisplan (RPA)
-1. Elige el Excel o CSV con los códigos y revisa la columna del código.
+### Cargar códigos de barras en Sisplan (RPA)
+1. Elige el Excel del pedido. Necesita las columnas *Coditm* (producto), *Codtal* (talle) y *CoditmalternativoCT* (código de barras).
 2. Toca *Iniciar*, inicia sesión en el navegador y toca *Confirmar automatización* en la ventana emergente.
-3. El robot abre *Cadastros › Produto*, busca cada código en *Pesquisar* y guarda en un Excel las columnas que muestra Sisplan, con el estado: *Encontrado*, *No encontrado* o *Revisar*. Solo consulta, no cambia nada.
+3. Por cada producto, el robot lo busca en *Cadastros › Produto*, abre *Gera Barras*, escribe cada código en *BARRACLI* y toca *Confirmar*. Después lo vuelve a abrir para comprobar que se guardó. El primero te lo muestra antes de confirmar.
+
+Talles: `S`→`P`, `M`→`M`, `L`→`G`, `XL`→`GG`, `XS`→`PP`; `85`→`8/5`, `105`→`10/5`. Si un talle del pedido no está en Sisplan, está repetido o ya tiene otro código, el robot cierra la ventana sin guardar ese producto, lo anota en *Para revisar* y sigue. Los talles dobles (`G/GG`, `P/M`) no se tocan.
 
 ### En las dos ventanas de consulta
 - **CSV con CDC.** Si no lo eliges, *Iniciar* te lo pide. Busca cualquier número de 44 dígitos, así que funciona con el CSV de Marangatu tal cual.
@@ -90,7 +92,7 @@ Cada pull request también compila el .exe y lo deja en *Actions → Artifacts* 
 pip install -r requirements.txt
 python app.py            :: ejecutar desde el código (interfaz PyQt6)
 python tests\test_core.py
-build_windows.bat        :: generar dist\ConsultaEkuatia.exe localmente
+build_windows.bat        :: generar dist\RPA_NY_STORE.exe localmente
 ```
 
 ## Notas sobre SIFEN

@@ -1,4 +1,4 @@
-"""Consulta e-Kuatia: aplicación de Windows (PyQt6).
+"""RPA NY STORE: aplicación de Windows (PyQt6).
 
 Ventana principal con dos procesos, cada uno en su propia ventana:
 - Automático: web service SIFEN con el certificado de la empresa (o una
@@ -31,7 +31,7 @@ import updater
 import tema
 from version import __version__
 
-NOMBRE = "Consulta e-Kuatia"
+NOMBRE = "RPA NY STORE"
 TITULO = f"{NOMBRE}  v{__version__}"
 
 # =====================================================================
@@ -130,6 +130,7 @@ class VentanaProceso(Emergentes, QMainWindow):
     rotulo_archivo = "CSV con CDC:"
     ayuda_archivo = "Elige el CSV de ventas con los CDC"
     filtro_archivo = "CSV (*.csv);;Todos (*.*)"
+    unidad = "fila"
 
     def __init__(self, principal: "Principal"):
         super().__init__()
@@ -158,17 +159,17 @@ class VentanaProceso(Emergentes, QMainWindow):
         self.armar_opciones(lay)
 
         # Rango
-        g = QGroupBox("Rango (opcional, para probar con pocas)")
+        g = QGroupBox("Rango (opcional, para hacer una prueba)")
         h = QHBoxLayout(g)
         self.desde = QSpinBox()
         self.desde.setRange(1, 1_000_000)
         self.hasta = QSpinBox()
         self.hasta.setRange(0, 1_000_000)
         self.hasta.setSpecialValueText("hasta el final")
-        h.addWidget(QLabel("Desde fila:"))
+        h.addWidget(QLabel(f"Desde {self.unidad}:"))
         h.addWidget(self.desde)
         h.addSpacing(16)
-        h.addWidget(QLabel("Hasta fila:"))
+        h.addWidget(QLabel(f"Hasta {self.unidad}:"))
         h.addWidget(self.hasta)
         h.addStretch()
         lay.addWidget(g)
@@ -310,7 +311,7 @@ class VentanaProceso(Emergentes, QMainWindow):
 
     def _fin(self, r):
         resumen = self.resumen(r)
-        self.estado.setText(resumen)
+        self.estado.setText(resumen.split("\n")[0])
         self._log(resumen + f"\nExcel: {self.salida.text()}")
         self._terminar(True)
         QMessageBox.information(self, NOMBRE, resumen)
@@ -1948,97 +1949,110 @@ class VentanaSisplan(Emergentes, QMainWindow):
         ev.accept()
 
 
-class VentanaProducto(VentanaProceso):
-    titulo = "Buscar productos (Sisplan)"
-    descripcion = ("RPA: abre Cadastros › Produto en Sisplan Web, busca en «Pesquisar» cada código de tu Excel y guarda lo que "
-                   "aparece. Tú inicias sesión y confirmas. Solo consulta: no cambia nada en Sisplan.")
-    nombre_excel = "productos_sisplan.xlsx"
-    rotulo_archivo = "Excel con códigos:"
-    ayuda_archivo = "Elige el Excel o CSV con los códigos a buscar"
+class VentanaBarras(VentanaProceso):
+    titulo = "Cargar códigos de barras (Sisplan)"
+    descripcion = ("RPA: busca cada producto del pedido en Cadastros › Produto, abre «Gera Barras», escribe en BARRACLI el código "
+                   "de cada talle y toca «Confirmar». Lo que no coincide no se guarda y te lo avisa al final.")
+    nombre_excel = "codigos_de_barras_resultado.xlsx"
+    rotulo_archivo = "Excel del pedido:"
+    ayuda_archivo = "Excel con Coditm, CoditmalternativoCT y Codtal"
     filtro_archivo = "Excel o CSV (*.xlsx *.xls *.xlsm *.csv *.txt)"
+    unidad = "producto"
 
     def armar_opciones(self, lay):
-        g = QGroupBox("Búsqueda")
+        g = QGroupBox("Opciones")
         f = QFormLayout(g)
-        self.columna = ComboSinRueda()
-        self.columna.setToolTip("Columna del archivo que tiene el código a buscar.")
-        f.addRow("Columna del código:", self.columna)
         self.navegador = ComboSinRueda()
         self.navegador.addItems(["Edge", "Chrome"])
         f.addRow("Navegador:", self.navegador)
-        self.copia = QCheckBox("Guardar una copia de la pantalla (para ajustar el robot)")
-        f.addRow("", self.copia)
+        self.revisar = QCheckBox("Mostrarme el primer producto antes de tocar «Confirmar»")
+        self.revisar.setChecked(True)
+        f.addRow("", self.revisar)
         lay.addWidget(g)
-        self.filas: list = []
+        self.pedido: list = []
         self._leido = ""
-        self.csv.textChanged.connect(self._leer_columnas)
+        self.csv.textChanged.connect(self._leer_pedido)
 
-    def _leer_columnas(self):
+    def _leer_pedido(self):
         ruta = self.csv.text()
-        self.columna.clear()
-        self.filas, self._leido = [], ""
+        self.pedido, self._leido, self._motivo = [], "", ""
         if not os.path.isfile(ruta):
             return
         try:
-            columnas, self.filas = sisplan_produto.leer_tabla(ruta)
+            self.pedido = sisplan_produto.leer_pedido(ruta)
         except Exception as e:  # noqa: BLE001
-            self.estado.setText(f"No pude leer el archivo: {str(e)[:200]}")
+            self._motivo = str(e)[:300]
+            self.estado.setText(f"No pude leer el pedido: {self._motivo}")
             return
         self._leido = ruta
-        self.columna.addItems(columnas)
-        self.columna.setCurrentIndex(sisplan_produto.columna_codigo(columnas))
-        self.estado.setText(f"{len(self.filas)} filas en el archivo. Revisa que la columna del código sea la correcta.")
+        con = sum(bool(p.avisos) for p in self.pedido)
+        self.estado.setText(f"{len(self.pedido)} productos y {sum(len(p.talles) for p in self.pedido)} códigos de barras."
+                            + (f" {con} producto(s) con problemas en el Excel: no se cargan." if con else ""))
 
     def validar_opciones(self):
-        if self._leido != self.csv.text() or not self.filas:
-            raise ValueError("No pude leer códigos de ese archivo. Usa un .xlsx o .csv con una columna de códigos.")
+        if self._leido != self.csv.text() or not self.pedido:
+            raise ValueError("No pude leer el pedido. " + getattr(self, "_motivo", ""))
         if os.path.abspath(self.salida.text()) == os.path.abspath(self.csv.text()):
-            raise ValueError("El resultado no puede guardarse encima del archivo de códigos.")
-        self._elegida, self._navegador = self.columna.currentIndex(), self.navegador.currentText()
+            raise ValueError("El resultado no puede guardarse encima del pedido.")
+        self._navegador, self._revisar = self.navegador.currentText(), self.revisar.isChecked()
 
     def trabajar(self, t):
         import ekuatia_web
 
-        lista = sisplan_produto.codigos(self.filas[t.desde - 1:t.hasta], self._elegida)
+        lista = self.pedido[t.desde - 1:t.hasta]
         if not lista:
-            raise ValueError("No hay códigos en el rango elegido.")
-        t.log.emit(f"Códigos a buscar: {len(lista)}")
+            raise ValueError("No hay productos en el rango elegido.")
+        carpeta = os.path.dirname(os.path.abspath(self.salida.text()))
+        t.log.emit(f"Productos a cargar: {len(lista)}")
         t.estado.emit("Abriendo el navegador…")
-        robot = sisplan_produto.ConsultaProducto(ekuatia_web.abrir_navegador(self._navegador), self._pedir, t.estado.emit,
-                                                 self.cancelar.is_set)
-        res = []
+        robot = sisplan_produto.CargaBarras(ekuatia_web.abrir_navegador(self._navegador), self._pedir, t.estado.emit,
+                                            self.cancelar.is_set)
+        res, seguidos, revisar = [], 0, self._revisar
         try:
             robot.abrir_login()
-            self._confirmar_sesion(robot, True, t.estado.emit, "empieza a buscar los códigos")
+            self._confirmar_sesion(robot, True, t.estado.emit, "empieza a cargar los códigos de barras")
             robot.abrir_pantalla()
-            for n, codigo in enumerate(lista, 1):
-                estado, enc, filas = robot.consultar(codigo)
-                res.append((codigo, estado, enc, filas))
-                t.progreso.emit(n, len(lista), f"{codigo}: {estado}")
-                if self.copia.isChecked() and n == 1:
-                    t.log.emit("Copia de la pantalla: " + robot.diagnostico(os.path.dirname(os.path.abspath(self.salida.text()))))
-                if n % 25 == 0:
+            for n, p in enumerate(lista, 1):
+                try:
+                    estado, detalle = robot.cargar_producto(p, revisar)
+                    seguidos = 0
+                except (sisplan_web.Detenido, core.DetenerProceso):
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    if robot.cerrado():
+                        raise core.DetenerProceso("Se cerró el navegador.") from e
+                    estado, detalle = "Error", str(e).split("\n")[0][:300]
+                    seguidos += 1
+                    if seguidos == 1:
+                        t.log.emit("Captura para ajustar el robot: " + robot.diagnostico(carpeta))
+                revisar = revisar and estado != "Cargado"
+                res.append((p, estado, detalle))
+                t.progreso.emit(n, len(lista), f"{p.codigo}: {estado}" + (f" ({detalle})" if detalle else ""))
+                if n % 5 == 0:
                     sisplan_produto.escribir(self.salida.text(), res)
+                if seguidos == 3:
+                    raise RuntimeError("Fallaron tres productos seguidos, así que me detuve. Mándame la carpeta "
+                                       "«diagnostico_sisplan_…» que quedó junto al resultado.")
         except Exception as e:
             aviso = str(e).split("\n")[0][:400]
-            if not robot.cerrado() and not self.cancelar.is_set() and not isinstance(e, core.DetenerProceso):
-                try:
-                    aviso += "\n\nGuardé una captura para poder ajustar el robot en: " + robot.diagnostico(
-                        os.path.dirname(os.path.abspath(self.salida.text())))
-                except Exception:  # noqa: BLE001
-                    pass
             if res:
                 sisplan_produto.escribir(self.salida.text(), res)
-                aviso += f"\n\nLos {len(res)} códigos ya buscados quedaron en: {self.salida.text()}"
+                aviso += f"\n\nEl resultado de los {len(res)} productos ya vistos quedó en: {self.salida.text()}"
             raise RuntimeError(aviso) from e
         finally:
             robot.cerrar()
         sisplan_produto.escribir(self.salida.text(), res)
-        t.fin.emit({"ok": sum(r[1] == "Encontrado" for r in res), "no": sum(r[1] == "No encontrado" for r in res),
-                    "revisar": sum(r[1] not in ("Encontrado", "No encontrado") for r in res)})
+        t.fin.emit({"ok": sum(e == "Cargado" for _, e, _ in res), "ya": sum(e == "Ya estaba" for _, e, _ in res),
+                    "mal": [f"{p.codigo}: {e}" + (f", {d}" if d else "") for p, e, d in res if e not in ("Cargado", "Ya estaba")]})
 
     def resumen(self, r):
-        return f"Terminado. Encontrados: {r['ok']} · No encontrados: {r['no']} · Para revisar: {r['revisar']}"
+        texto = f"Terminado. Cargados: {r['ok']} · Ya estaban: {r['ya']} · No se cargaron: {len(r['mal'])}"
+        if r["mal"]:
+            texto += "\n\nPara revisar:\n" + "\n".join("• " + m[:140] for m in r["mal"][:8])
+            if len(r["mal"]) > 8:
+                texto += f"\n… y {len(r['mal']) - 8} más"
+            texto += "\n\nEstá todo en la hoja «Para revisar» del Excel."
+        return texto
 
 
 class Principal(QMainWindow):
@@ -2057,7 +2071,7 @@ class Principal(QMainWindow):
             (VentanaSemiautomatica, "RPA en el navegador sobre e-Kuatia. Tú resuelves el CAPTCHA de cada factura."),
             (VentanaTiendas, "Aprende qué vende cada tienda y separa las facturas por tienda para la salida de inventario."),
             (VentanaSisplan, "RPA que carga en Sisplan Web la salida manual de cada tienda. Tú inicias sesión y guardas."),
-            (VentanaProducto, "RPA que busca en Cadastros › Produto cada código de un Excel y guarda el resultado."),
+            (VentanaBarras, "RPA que carga en cada producto el código de barras de cada talle, a partir del pedido."),
         ):
             b = tema.Opcion(clase.titulo, detalle)
             b.clicked.connect(lambda c=clase: self.abrir(c))

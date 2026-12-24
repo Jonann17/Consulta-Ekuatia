@@ -1,6 +1,7 @@
-"""RPA de consulta: Sisplan Web › Cadastros › Produto. Escribe cada código de un Excel en «Pesquisar» y lee el resultado.
+"""RPA de códigos de barras: Sisplan Web › Cadastros › Produto › Gera Barras.
 
-Solo consulta: no toca Incluir, Alterar ni ningún otro botón de la pantalla.
+Busca cada producto del pedido, escribe en BARRACLI el código de barras de cada talle y toca «Confirmar». Si algún talle
+del pedido no está en Sisplan, cierra la ventana sin guardar, lo anota y sigue con el próximo.
 """
 from __future__ import annotations
 
@@ -13,14 +14,18 @@ from dataclasses import dataclass, field
 import sisplan_web as W
 from tienda import _norm
 
-NOMBRES_CODIGO = ("CODIGO DE BARRAS", "BARRACLI", "CODIGO PRODUTO", "CODIGO PRODUCTO", "CODIGO", "CODITM", "COD", "BARRA", "REFERENCIA")
-
+# Número de columna por su encabezado, que puede traer pegado el texto de su filtro.
+_JS = W._JS + r"""
+var columna = function (h, n) { var i = h.indexOf(n); if (i >= 0) return i;
+    return h.findIndex(function (x) { return x.indexOf(n + ' ') === 0; }); };
+var titulos = function (t) { return todos('th', t).map(function (x) { return norm(x.textContent); }); };
+"""
 # Tabla de productos: [encabezados, filas]. Con desplazamiento, el encabezado puede estar en otra tabla.
-JS_PRODUCTOS = W._JS + r"""
+JS_PRODUCTOS = _JS + r"""
 var enc = null, filas = [];
 todos('table').forEach(function (t) {
     var h = todos('th', t).map(function (x) { return (x.textContent || '').replace(/\s+/g, ' ').trim(); });
-    if (!h.some(function (x) { return norm(x) === 'CODIGO PRODUTO'; })) return;
+    if (columna(titulos(t), 'CODIGO PRODUTO') < 0) return;
     enc = enc || h;
     Array.from(t.tBodies).forEach(function (b) { Array.from(b.rows).forEach(function (r) {
         if (r.cells.length === enc.length && visible(r)) filas.push(Array.from(r.cells).map(function (c) {
@@ -29,13 +34,74 @@ todos('table').forEach(function (t) {
 });
 return enc ? { enc: enc, filas: filas } : null;
 """
-JS_PESQUISAR = W._JS + r"""
-if (!todos('th').some(function (x) { return norm(x.textContent) === 'CODIGO PRODUTO'; })) return null;
+JS_PESQUISAR = _JS + r"""
+if (columna(titulos(document), 'CODIGO PRODUTO') < 0) return null;
 return todos('input').filter(function (x) { return visible(x) && /^PESQUISAR/.test(norm(x.placeholder)); })[0] ||
        todos('input[type=search]').filter(visible)[0] || null;
 """
+# Botón con el código en la fila del producto: abre el menú (Editar, Excluir, Gera Barras…).
+JS_CHIP = _JS + r"""
+var codigo = norm(arguments[0]), col = -1, celdas = [];
+todos('table').forEach(function (t) {
+    var i = columna(titulos(t), 'CODIGO PRODUTO');
+    if (i < 0) return;
+    if (col < 0) col = i;
+    todos('tbody tr', t).forEach(function (r) {
+        var c = r.cells[col];
+        if (c && visible(r) && norm((c.innerText || '').trim().split('\\n')[0]) === codigo) celdas.push(c);
+    });
+});
+if (celdas.length !== 1) return null;
+return todos('button, a, [role=button], [data-toggle], [data-bs-toggle]', celdas[0]).filter(visible)[0] ||
+       todos('*', celdas[0]).filter(function (e) { return visible(e) && norm(e.textContent) === codigo; }).pop() || celdas[0];
+"""
+JS_MENU = _JS + r"""
+return todos('a, button, li, div, span').filter(function (e) {
+    return visible(e) && norm(e.textContent) === 'GERA BARRAS'; }).pop() || null;
+"""
+# Ventana «Barra - Cadastro de Itens de Estoque».
+_VENTANA = _JS + r"""
+var titulo = todos('h1, h2, h3, h4, h5, h6, div, span, p').filter(function (e) {
+    return visible(e) && /^BARRA - CADASTRO DE ITENS/.test(norm(e.textContent)) && norm(e.textContent).length < 60; }).pop();
+var ventana = titulo && (titulo.closest('.modal, [role=dialog], .modal-dialog') || null);
+for (var p = titulo && titulo.parentElement; p && !ventana; p = p.parentElement)
+    if (columna(titulos(p), 'BARRACLI') >= 0) ventana = p;
+var enc = null, filas = [];
+if (ventana) todos('table', ventana).forEach(function (t) {
+    var h = titulos(t);
+    if (columna(h, 'BARRACLI') >= 0 && columna(h, 'TAM') >= 0) enc = enc || h;
+});
+if (enc) todos('tbody tr', ventana).forEach(function (r) {
+    if (r.cells.length === enc.length && r.cells[columna(enc, 'BARRACLI')].querySelector('input')) filas.push(r); });
+var celda = function (r, n) { return r.cells[columna(enc, n)]; };
+"""
+JS_BARRAS = _VENTANA + r"""
+if (!ventana) return null;
+var m = /(\d+)\s+REGISTRO/.exec(norm(ventana.innerText));
+return { codigos: todos('input', ventana).filter(function (x) { return !x.closest('td, th'); }).map(function (x) { return x.value.trim(); }),
+    total: m ? +m[1] : null,
+    filas: filas.map(function (r) { return { talle: (celda(r, 'TAM').innerText || '').trim(), color: (celda(r, 'COR') || {}).innerText || '',
+        barra: celda(r, 'BARRACLI').querySelector('input').value.trim() }; }) };
+"""
+JS_BARRACLI = _VENTANA + "return filas[arguments[0]] ? celda(filas[arguments[0]], 'BARRACLI').querySelector('input') : null;"
+JS_CONFIRMAR = _VENTANA + r"""
+return ventana ? todos('button, a, input[type=button], input[type=submit]', ventana).filter(function (b) {
+    return visible(b) && norm(b.textContent || b.value) === 'CONFIRMAR'; })[0] || null : null;
+"""
+JS_CERRAR = _VENTANA + r"""
+return ventana ? todos('.btn-close, .close, [data-dismiss=modal], [data-bs-dismiss=modal], [aria-label=Close], button, a, span', ventana)
+    .filter(function (b) { return visible(b) && (b.matches('.btn-close, .close, [data-dismiss=modal], [data-bs-dismiss=modal], [aria-label=Close]')
+        || /^[×✕✖xX]$/.test(b.textContent.trim())); })[0] || null : null;
+"""
+# Aviso que aparece al confirmar: [texto, botón para cerrarlo o null].
+JS_RESPUESTA = _JS + r"""
+var a = todos('.swal2-popup, .swal-modal, .sweet-alert, .toast, .alert-danger, .alert-success').filter(visible)[0];
+if (!a) return null;
+var bs = todos('button', a).filter(visible);
+return [(a.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 400), bs.length === 1 ? bs[0] : null, bs.length];
+"""
 # La opción del buscador de pantallas, por su ruta: «Produto» solo también es el nombre de un menú.
-JS_OPCION = W._JS + r"""
+JS_OPCION = _JS + r"""
 return todos('*').filter(function (e) { return visible(e) && /^CADASTROS\W+PRODUTO\W+PRODUTO$/.test(norm(e.textContent)); }).pop() || null;
 """
 
@@ -47,7 +113,7 @@ def _texto(v) -> str:
 
 
 def leer_tabla(ruta: str) -> tuple[list[str], list[list[str]]]:
-    """Columnas y filas del archivo. Si la primera fila no es un encabezado, las columnas se llaman «Columna 1»…"""
+    """Encabezados y filas del archivo, sin las vacías ni la del total."""
     if ruta.lower().endswith((".csv", ".txt")):
         crudo = open(ruta, "rb").read()
         try:
@@ -72,19 +138,7 @@ def leer_tabla(ruta: str) -> tuple[list[str], list[list[str]]]:
         raise ValueError("El archivo está vacío.")
     ancho = max(map(len, filas))
     filas = [f + [""] * (ancho - len(f)) for f in filas]
-    if any(re.search(r"\d", c) for c in filas[0]) and not any(_norm(c) in NOMBRES_CODIGO for c in filas[0]):
-        return [f"Columna {i + 1}" for i in range(ancho)], filas
-    return [c or f"Columna {i + 1}" for i, c in enumerate(filas[0])], filas[1:]
-
-
-def columna_codigo(columnas: list[str]) -> int:
-    normales = [_norm(c) for c in columnas]
-    return next((normales.index(n) for n in NOMBRES_CODIGO if n in normales), 0)
-
-
-def codigos(filas: list[list[str]], columna: int) -> list[str]:
-    """Sin vacíos ni repetidos, en el orden del archivo."""
-    return list(dict.fromkeys(f[columna] for f in filas if f[columna]))
+    return filas[0], filas[1:]
 
 
 # ------------------------------------------------------------- pedido con códigos de barras por talle
@@ -107,6 +161,8 @@ def talle_sisplan(talle: str, otros: list[str] = ()) -> str | None:
     m = re.fullmatch(r"(\d+)[./]5", t)
     if m:
         return f"{int(m[1])}/5"
+    if t in LETRAS.values():
+        return t
     if not t.isdigit():
         return None
     n = int(t)
@@ -158,7 +214,9 @@ def leer_pedido(ruta: str) -> list[Producto]:
     return productos
 
 
-class ConsultaProducto(W.SalidaManual):
+class CargaBarras(W.SalidaManual):
+    """Usa la navegación del robot de salidas, en otra pantalla."""
+
     def abrir_pantalla(self):
         self._abrir("Produto", "produto", lambda: self._buscar(JS_PESQUISAR), "Cadastros › Produto › Produto", JS_OPCION)
 
@@ -190,7 +248,7 @@ class ConsultaProducto(W.SalidaManual):
                 raise W.Detenido("Detenido por ti.")
             t = self._leer()
             if t:
-                claves = [i for i, h in enumerate(t["enc"]) if _norm(h) in ("CODIGO PRODUTO", "CODIGO2")]
+                claves = [i for i, h in enumerate(t["enc"]) if re.match(r"CODIGO ?(PRODUTO|2)\b", _norm(h))]
                 exactas = [f for f in t["filas"] if any(_norm(f[i]) == buscado for i in claves)]
                 if exactas:
                     return "Encontrado", t["enc"], exactas
@@ -208,28 +266,210 @@ class ConsultaProducto(W.SalidaManual):
                 return "Sin respuesta de Sisplan", [], []
             time.sleep(0.25)
 
+    # --------------------------------------------------------- Gera Barras
+    def _abrir_barras(self, codigo: str) -> dict:
+        """Abre «Gera Barras» de ese producto y devuelve lo que muestra la ventana."""
+        from selenium.common.exceptions import WebDriverException
+        from selenium.webdriver.common.keys import Keys
 
-def escribir(ruta: str, resultados: list[tuple[str, str, list[str], list[list[str]]]]):
+        def teclado(b):
+            self.d.execute_script("arguments[0].focus()", b)
+            b.send_keys(Keys.ENTER)
+
+        opcion = None
+        for abrir in (self._clic, teclado, self._clic):
+            opcion = self._buscar(JS_MENU)
+            chip = None if opcion else self._esperar(lambda: self._buscar(JS_CHIP, codigo), 5)
+            if chip:
+                try:
+                    abrir(chip)
+                except WebDriverException:
+                    if self.cerrado():
+                        raise W.Detenido("Se cerró el navegador.") from None
+                opcion = self._esperar(lambda: self._buscar(JS_MENU), 3)
+            if opcion:
+                break
+        if not opcion:
+            raise RuntimeError("no se abrió el menú del producto")
+        self._clic(opcion)
+
+        def lista():
+            v = self._buscar(JS_BARRAS)
+            return v if v and v["filas"] and not (self._buscar(W.JS_AVISO) or {}).get("cargando") else None
+
+        v = self._esperar(lista)
+        if not v:
+            raise RuntimeError("no se abrió la ventana «Gera Barras» o no tiene talles")
+        while True:  # la lista puede llegar en partes
+            time.sleep(0.5)
+            otra = lista()
+            if otra == v:
+                break
+            v = otra or v
+        if _norm(codigo) not in map(_norm, v["codigos"]):
+            raise RuntimeError(f"la ventana «Gera Barras» no es la de {codigo}")
+        return v
+
+    def _cerrar_barras(self):
+        for _ in range(3):
+            if not self._buscar(JS_BARRAS):
+                return
+            x = self._buscar(JS_CERRAR)
+            if x:
+                self._clic(x)
+            if self._esperar(lambda: not self._buscar(JS_BARRAS), 4):
+                time.sleep(0.3)
+                return
+        if self.preguntar("No pude cerrar la ventana «Barra - Cadastro de Itens de Estoque».\n\nCiérrala tú con la ✕, sin "
+                          "confirmar, y toca «Ya la cerré».", ["Ya la cerré", "Detener"]) != 0 or self._buscar(JS_BARRAS):
+            raise W.Detenido("Quedó abierta la ventana de códigos de barras.")
+
+    def _escribir_barra(self, n: int, barra: str):
+        from selenium.common.exceptions import WebDriverException
+        from selenium.webdriver.common.keys import Keys
+
+        quedo = lambda: self._buscar(JS_BARRAS)["filas"][n]["barra"] == barra  # noqa: E731
+        el = self._buscar(JS_BARRACLI, n)
+        try:
+            self._clic(el)
+            self.d.execute_script("arguments[0].select()", el)
+            el.send_keys(Keys.DELETE)
+            el.send_keys(barra)
+            el.send_keys(Keys.TAB)  # al salir del campo, la página toma el valor
+        except WebDriverException:
+            if self.cerrado():
+                raise W.Detenido("Se cerró el navegador.") from None
+        if not self._esperar(quedo, 1):
+            self.d.execute_script(W.JS_VALOR, self._buscar(JS_BARRACLI, n), barra)
+            if not self._esperar(quedo, 1):
+                raise RuntimeError(f"Sisplan no aceptó el código {barra}")
+
+    def cargar_producto(self, p: Producto, revisar: bool = False) -> tuple[str, str]:
+        """(estado, detalle). Estados: Cargado, Ya estaba, No encontrado, No coincide, Error."""
+        if p.avisos:
+            return "No coincide", "; ".join(p.avisos)
+        self._cerrar_barras()
+        for _ in range(2):  # si no aparece, se busca otra vez antes de darlo por perdido
+            estado = self.consultar(p.codigo)[0]
+            if self._esperar(lambda: self._buscar(JS_CHIP, p.codigo), 2):
+                break
+        else:
+            if estado.startswith("Sin respuesta"):
+                raise RuntimeError("Sisplan no respondió a la búsqueda")
+            return "No encontrado", "el producto no aparece en Sisplan"
+        try:
+            v = self._abrir_barras(p.codigo)
+            destino, problemas = casar(p, v["filas"])
+            if problemas:
+                if v["total"] and v["total"] > len(v["filas"]):
+                    problemas.append(f"la ventana muestra {len(v['filas'])} de {v['total']} talles")
+                return "No coincide", "; ".join(problemas)
+            faltan = {n: b for n, b in destino.items() if v["filas"][n]["barra"] != b}
+            if not faltan:
+                return "Ya estaba", ""
+            for n, b in faltan.items():
+                self._escribir_barra(n, b)
+            esperado = [destino.get(n, f["barra"]) for n, f in enumerate(v["filas"])]
+            if [f["barra"] for f in self._buscar(JS_BARRAS)["filas"]] != esperado:
+                raise RuntimeError("los códigos no quedaron como debían; no se guardó")
+            if revisar and self.preguntar(
+                    f"Primer producto: {p.codigo}.\n\nMira en Sisplan que cada talle tenga su código en BARRACLI. Si está bien, "
+                    "el robot toca «Confirmar» y sigue solo con los demás.", ["Está bien: confirmar y seguir", "Detener"]) != 0:
+                raise W.Detenido("Detenido por ti. Ese producto no se guardó.")
+            boton = self._buscar(JS_CONFIRMAR)
+            if not boton:
+                raise RuntimeError("no encontré el botón «Confirmar»; no se guardó")
+            self._clic(boton)
+            aviso = self._respuesta_confirmar()
+            boton = None if aviso else self._buscar(JS_CONFIRMAR)
+            if boton:  # no pasó nada: se toca otra vez, con el teclado, como una persona
+                from selenium.webdriver.common.keys import Keys
+
+                self.d.execute_script("arguments[0].focus()", boton)
+                boton.send_keys(Keys.ENTER)
+                aviso = self._respuesta_confirmar()
+            # la prueba de que se guardó es volver a abrirlo
+            self._cerrar_barras()
+            v = self._abrir_barras(p.codigo)
+            destino, problemas = casar(p, v["filas"])
+            if problemas or any(v["filas"][n]["barra"] != b for n, b in destino.items()):
+                return "Error", "Sisplan no guardó los códigos" + (f": {aviso}" if aviso else "")
+            return "Cargado", ""
+        finally:
+            if not self.cerrado() and not self.cancelado():
+                self._cerrar_barras()
+
+    def _respuesta_confirmar(self) -> str:
+        """Espera lo que Sisplan muestre después de «Confirmar». Devuelve el texto del aviso, si hubo."""
+        texto = ""
+
+        def lista():
+            if (self._buscar(W.JS_AVISO) or {}).get("cargando"):
+                return None
+            return self._buscar(JS_RESPUESTA) or not self._buscar(JS_BARRAS)
+
+        time.sleep(0.5)
+        for _ in range(4):
+            r = self._esperar(lista, 6)
+            if not isinstance(r, list):
+                break
+            texto = r[0]
+            if r[2] > 1:  # una pregunta: la contesta la persona
+                if self.preguntar(f"Sisplan pregunta:\n\n{texto}\n\nContéstalo tú en el navegador.",
+                                  ["Ya lo contesté", "Detener"]) != 0:
+                    raise W.Detenido("Detenido por ti.")
+            elif r[1]:
+                self._clic(r[1])
+            else:  # aviso que se va solo
+                self._esperar(lambda: not self._buscar(JS_RESPUESTA), 8)
+            time.sleep(0.5)
+        return texto
+
+
+def casar(p: Producto, filas: list[dict]) -> tuple[dict[int, str], list[str]]:
+    """Fila de Sisplan para cada talle del pedido, y los motivos por los que no se puede cargar."""
+    destino, problemas = {}, []
+    talles = [talle_en_sisplan(f["talle"]) for f in filas]
+    for talle, buscado, barra in p.talles:
+        donde = [n for n, t in enumerate(talles) if t == buscado]
+        if not donde:
+            problemas.append(f"el talle {talle} ({buscado}) no está en Sisplan")
+        elif len(donde) > 1:
+            problemas.append(f"el talle {talle} ({buscado}) está {len(donde)} veces en Sisplan (¿varios colores?)")
+        elif filas[donde[0]]["barra"] not in ("", barra):
+            problemas.append(f"el talle {talle} ({buscado}) ya tiene otro código: {filas[donde[0]]['barra']}")
+        else:
+            destino[donde[0]] = barra
+    if problemas:
+        problemas.append("talles en Sisplan: " + ", ".join(f["talle"] for f in filas))
+    return destino, problemas
+
+
+def talle_en_sisplan(talle: str) -> str:
+    """8/5, 8.5 y 8,5 son el mismo talle. Los dobles (G/GG, P/M, 37/38) quedan como están y no coinciden con ninguno."""
+    return re.sub(r"^0*(\d+)[.,/]5$", r"\1/5", _norm(talle))
+
+
+def escribir(ruta: str, resultados: list[tuple[Producto, str, str]]):
     from openpyxl import Workbook
     from openpyxl.styles import Font
 
-    enc = []
-    for _, _, e, _ in resultados:
-        enc += [h for h in e if h and h not in enc]
     libro = Workbook()
-    h = libro.active
-    h.title = "Productos"
-    h.append(["Código buscado", "Estado"] + enc)
-    for codigo, estado, e, filas in resultados:
-        for f in filas or [[]]:
-            d = dict(zip(e, f))
-            h.append([codigo, estado] + [d.get(x, "") for x in enc])
-    for c in h[1]:
-        c.font = Font(bold=True)
-    h.freeze_panes = "A2"
-    for fila in h.iter_rows(min_row=2):
-        for c in fila:
-            c.data_type = "s"  # los códigos quedan como texto, con sus ceros
-    for col, ancho in zip("ABCDE", (22, 30, 22, 14, 50)):
-        h.column_dimensions[col].width = ancho
+    todos, revisar = libro.active, libro.create_sheet("Para revisar")
+    todos.title = "Resultado"
+    for h in (todos, revisar):
+        h.append(["Código", "Descripción", "Talle pedido", "Talle Sisplan", "Código de barras", "Estado", "Detalle"])
+        h.freeze_panes = "A2"
+        for col, ancho in zip("ABCDEFG", (16, 36, 13, 13, 18, 16, 80)):
+            h.column_dimensions[col].width = ancho
+    for p, estado, detalle in resultados:
+        for talle, destino, barra in p.talles or [("", "", "")]:
+            for h in (todos,) if estado in ("Cargado", "Ya estaba") else (todos, revisar):
+                h.append([p.codigo, p.descripcion, talle, destino, barra, estado, detalle])
+    for h in (todos, revisar):
+        for c in h[1]:
+            c.font = Font(bold=True)
+        for fila in h.iter_rows(min_row=2):
+            for c in fila:
+                c.data_type = "s"  # los códigos quedan como texto, con sus ceros
     libro.save(ruta)
