@@ -32,6 +32,7 @@ import tema
 from version import __version__
 
 NOMBRE = "RPA NY STORE"
+NAVEGADORES = ["Chrome", "Edge"] if sys.platform == "darwin" else ["Edge", "Chrome"]
 TITULO = f"{NOMBRE}  v{__version__}"
 
 # =====================================================================
@@ -463,7 +464,7 @@ class VentanaSemiautomatica(VentanaProceso):
         g = QGroupBox("Navegador")
         h = QHBoxLayout(g)
         self.navegador = QComboBox()
-        self.navegador.addItems(["Edge", "Chrome"])
+        self.navegador.addItems(NAVEGADORES)
         self.espera = QSpinBox()
         self.espera.setRange(15, 3600)
         self.espera.setValue(180)
@@ -1623,7 +1624,7 @@ class VentanaSisplan(Emergentes, QMainWindow):
         h = QHBoxLayout(fila)
         h.setContentsMargins(0, 0, 0, 0)
         self.navegador = QComboBox()
-        self.navegador.addItems(["Edge", "Chrome"])
+        self.navegador.addItems(NAVEGADORES)
         h.addWidget(self.navegador)
         h.addStretch()
         f.addRow("Navegador:", fila)
@@ -1963,7 +1964,7 @@ class VentanaBarras(VentanaProceso):
         g = QGroupBox("Opciones")
         f = QFormLayout(g)
         self.navegador = ComboSinRueda()
-        self.navegador.addItems(["Edge", "Chrome"])
+        self.navegador.addItems(NAVEGADORES)
         f.addRow("Navegador:", self.navegador)
         self.revisar = QCheckBox("Mostrarme el primer producto antes de tocar «Confirmar»")
         self.revisar.setChecked(True)
@@ -2136,7 +2137,7 @@ class Principal(QMainWindow):
             if not silencioso:
                 QMessageBox.information(self, NOMBRE, f"Ya tienes la última versión (v{__version__}).")
             return
-        if not info["url"] or not updater.es_ejecutable():
+        if not info["url"] or not updater.puede_instalar():
             QMessageBox.information(self, NOMBRE, f"Hay una versión nueva v{info['version']}.\n"
                                                   f"Descárgala en:\n{info['pagina']}")
             return
