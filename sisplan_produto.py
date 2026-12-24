@@ -5,13 +5,15 @@ Solo consulta: no toca Incluir, Alterar ni ningún otro botón de la pantalla.
 from __future__ import annotations
 
 import csv
+import io
 import re
 import time
+from dataclasses import dataclass, field
 
 import sisplan_web as W
 from tienda import _norm
 
-NOMBRES_CODIGO = ("CODIGO DE BARRAS", "BARRACLI", "CODIGO PRODUTO", "CODIGO PRODUCTO", "CODIGO", "COD", "BARRA", "REFERENCIA")
+NOMBRES_CODIGO = ("CODIGO DE BARRAS", "BARRACLI", "CODIGO PRODUTO", "CODIGO PRODUCTO", "CODIGO", "CODITM", "COD", "BARRA", "REFERENCIA")
 
 # Tabla de productos: [encabezados, filas]. Con desplazamiento, el encabezado puede estar en otra tabla.
 JS_PRODUCTOS = W._JS + r"""
@@ -58,10 +60,14 @@ def leer_tabla(ruta: str) -> tuple[list[str], list[list[str]]]:
     else:
         from openpyxl import load_workbook
 
-        libro = load_workbook(ruta, read_only=True, data_only=True)
+        crudo = open(ruta, "rb").read()
+        if not crudo.startswith(b"PK"):
+            raise ValueError("Es un Excel de formato antiguo. Ábrelo en Excel y guárdalo como .xlsx.")
+        # se lee por contenido: hay sistemas que exportan .xlsx con la extensión .xls
+        libro = load_workbook(io.BytesIO(crudo), read_only=True, data_only=True)
         filas = [[_texto(c) for c in f] for f in libro.worksheets[0].iter_rows(values_only=True)]
         libro.close()
-    filas = [f for f in filas if any(f)]
+    filas = [f for f in filas if any(f) and not re.match(r"TOTAL( GENERAL)?$", _norm(next(filter(None, f))))]
     if not filas:
         raise ValueError("El archivo está vacío.")
     ancho = max(map(len, filas))
@@ -79,6 +85,77 @@ def columna_codigo(columnas: list[str]) -> int:
 def codigos(filas: list[list[str]], columna: int) -> list[str]:
     """Sin vacíos ni repetidos, en el orden del archivo."""
     return list(dict.fromkeys(f[columna] for f in filas if f[columna]))
+
+
+# ------------------------------------------------------------- pedido con códigos de barras por talle
+LETRAS = {"XXS": "PPP", "XS": "PP", "S": "P", "M": "M", "L": "G", "XL": "GG", "XXL": "2GG", "2XL": "2GG", "3XL": "3GG"}
+
+
+@dataclass
+class Producto:
+    codigo: str
+    descripcion: str
+    talles: list[tuple[str, str, str]] = field(default_factory=list)  # (talle del pedido, talle en Sisplan, código de barras)
+    avisos: list[str] = field(default_factory=list)
+
+
+def talle_sisplan(talle: str, otros: list[str] = ()) -> str | None:
+    """Como lo escribe Sisplan: 105 → 10/5, 85 → 8/5, S → P, XL → GG. None si no se puede saber."""
+    t = _norm(talle).replace(",", ".")
+    if t in LETRAS:
+        return LETRAS[t]
+    m = re.fullmatch(r"(\d+)[./]5", t)
+    if m:
+        return f"{int(m[1])}/5"
+    if not t.isdigit():
+        return None
+    n = int(t)
+    if n % 10 == 5 and (55 <= n <= 95 or 105 <= n <= 155):
+        return f"{n // 10}/5"
+    if n in (15, 25, 35, 45):  # 4,5 de calzado o talle 45: lo dicen los otros talles del producto
+        enteros = [int(o) for o in map(_norm, otros) if o.isdigit() and int(o) % 10 != 5]
+        if enteros and max(enteros) < 15:
+            return f"{n // 10}/5"
+        return str(n) if enteros and min(enteros) > 15 else None
+    return str(n) if n < 60 else None
+
+
+def leer_pedido(ruta: str) -> list[Producto]:
+    """Agrupa el pedido por producto: un código de barras por talle."""
+    columnas, filas = leer_tabla(ruta)
+    normales = [_norm(c) for c in columnas]
+    faltan = [c for c in ("CODITM", "CODITMALTERNATIVOCT", "CODTAL") if c not in normales]
+    if faltan:
+        raise ValueError("Al pedido le faltan columnas: " + ", ".join(faltan))
+    i_cod, i_bar, i_tal = (normales.index(c) for c in ("CODITM", "CODITMALTERNATIVOCT", "CODTAL"))
+    i_desc = normales.index("DESCRIPCION") if "DESCRIPCION" in normales else None
+    grupos: dict[str, list] = {}
+    for f in filas:
+        if f[i_cod]:
+            grupos.setdefault(f[i_cod], []).append(f)
+    usos: dict[str, set] = {}
+    for f in filas:
+        usos.setdefault(f[i_bar], set()).add((f[i_cod], f[i_tal]))
+    productos = []
+    for codigo, fs in grupos.items():
+        p = Producto(codigo, fs[0][i_desc] if i_desc is not None else "")
+        vistos: dict[str, str] = {}
+        for f in fs:
+            talle, barra = f[i_tal], f[i_bar]
+            destino = talle_sisplan(talle, [x[i_tal] for x in fs])
+            if not destino:
+                p.avisos.append(f"No sé qué talle de Sisplan es «{talle}»")
+            elif not re.fullmatch(r"\d{8,14}", barra):
+                p.avisos.append(f"Talle {talle}: código de barras inválido «{barra}»")
+            elif len(usos[barra]) > 1:
+                p.avisos.append(f"Talle {talle}: el código {barra} está repetido en el pedido")
+            elif vistos.get(destino, barra) != barra:
+                p.avisos.append(f"Talle {talle}: tiene dos códigos de barras distintos")
+            elif destino not in vistos:
+                vistos[destino] = barra
+                p.talles.append((talle, destino, barra))
+        productos.append(p)
+    return productos
 
 
 class ConsultaProducto(W.SalidaManual):

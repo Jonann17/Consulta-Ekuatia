@@ -36,6 +36,29 @@ def test_archivos():
         assert h["A3"].value == "X" and h["B3"].value == "No encontrado"
 
 
+def test_pedido():
+    ts = lambda *x: [P.talle_sisplan(t, x) for t in x]  # noqa: E731
+    assert ts("11", "95", "8", "85", "105", "7.5", "115") == ["11", "9/5", "8", "8/5", "10/5", "7/5", "11/5"]
+    assert ts("XS", "S", "M", "L", "XL", "XXL") == ["PP", "P", "M", "G", "GG", "2GG"]
+    assert ts("4", "45", "5") == ["4", "4/5", "5"] and ts("44", "45", "46") == ["44", "45", "46"]
+    assert P.talle_sisplan("45") is None and P.talle_sisplan("RARO") is None
+    with tempfile.TemporaryDirectory() as d:
+        ruta = os.path.join(d, "PEDIDO.xls")  # .xlsx con extensión .xls, como lo exporta el proveedor
+        libro = Workbook()
+        for f in (["Coditm", "Descripcion", "CoditmalternativoCT", "Codtal", "Precio", "Suma de Cantidad"],
+                  ["A1", "ZAPATO", "198966874381", "105", 126, 1], ["A1", "ZAPATO", "198966877610", "9", 126, 2],
+                  ["B2", "REMERA", "198965535702", "S", 25, 1], ["B2", "REMERA", "198965535702", "M", 25, 1],
+                  ["B2", "REMERA", "198965535703", "L", 25, 1], ["Total general", None, None, None, None, 6]):
+            libro.active.append(f)
+        with open(ruta, "wb") as h:
+            libro.save(h)
+        a, b = P.leer_pedido(ruta)
+        assert a.talles == [("105", "10/5", "198966874381"), ("9", "9", "198966877610")] and not a.avisos
+        assert b.talles == [("L", "G", "198965535703")] and len(b.avisos) == 2  # un código para dos talles: no se usa
+        col, filas = P.leer_tabla(ruta)
+        assert P.codigos(filas, P.columna_codigo(col)) == ["A1", "B2"]
+
+
 def test_navegador():
     import test_sisplan as ts
 
@@ -63,6 +86,7 @@ def test_navegador():
 
 if __name__ == "__main__":
     test_archivos()
+    test_pedido()
     if os.environ.get("NAVEGADOR"):
         test_navegador()
     print("OK")

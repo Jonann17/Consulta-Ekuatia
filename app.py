@@ -1955,7 +1955,7 @@ class VentanaProducto(VentanaProceso):
     nombre_excel = "productos_sisplan.xlsx"
     rotulo_archivo = "Excel con códigos:"
     ayuda_archivo = "Elige el Excel o CSV con los códigos a buscar"
-    filtro_archivo = "Excel o CSV (*.xlsx *.xlsm *.csv *.txt)"
+    filtro_archivo = "Excel o CSV (*.xlsx *.xls *.xlsm *.csv *.txt)"
 
     def armar_opciones(self, lay):
         g = QGroupBox("Búsqueda")
