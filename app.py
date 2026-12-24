@@ -2016,7 +2016,9 @@ class VentanaBarras(VentanaProceso):
                 try:
                     estado, detalle = robot.cargar_producto(p, revisar)
                     seguidos = 0
-                except (sisplan_web.Detenido, core.DetenerProceso):
+                except (sisplan_web.Detenido, core.DetenerProceso) as e:
+                    if isinstance(e, sisplan_web.Detenido) and "por ti" not in str(e) and not robot.cerrado():
+                        t.log.emit("Captura para ajustar el robot: " + robot.diagnostico(carpeta))
                     raise
                 except Exception as e:  # noqa: BLE001
                     if robot.cerrado():

@@ -43,7 +43,9 @@ addEventListener('DOMContentLoaded', () => {
             setTimeout(() => { sw.innerHTML = `<p>${falla ? 'Erro ao salvar' : 'Registro salvo com sucesso!'}</p><button>OK</button>`; sw.style.display = 'block';
               sw.querySelector('button').onclick = () => { sw.style.display = 'none'; if (!falla) cierra(); }; }, 500); }; }, 300); }, 300);
     });
-    document.querySelector('input[type=search]').oninput = ev => { const v = ev.target.value, n = ++turno;
+    const q = document.querySelector('input[type=search]');  // al escribir pierde el texto de ayuda, y Enter recarga la lista
+    q.onkeydown = ev => { if (ev.key === 'Enter') { eventos.push('ENTER'); q.value = ''; pinta(''); } };
+    q.oninput = ev => { q.placeholder = ''; q.type = 'text'; const v = ev.target.value, n = ++turno;
       setTimeout(() => { if (n !== turno) return; $('ld').style.display = 'block'; setTimeout(() => { $('ld').style.display = 'none'; pinta(v); }, 500); }, 400); };
     return;
   }
