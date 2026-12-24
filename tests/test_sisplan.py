@@ -1,6 +1,6 @@
 """RPA de salida en Sisplan. Ejecutar: python tests/test_sisplan.py
 
-Con NAVEGADOR=1, 2 o 3 (tres grupos, se pueden correr a la vez) prueba también el robot en un Chrome real contra tests/sisplan_simulado.html.
+Con NAVEGADOR=1 a 5 (cinco grupos, se pueden correr a la vez) prueba también el robot en un Chrome real contra tests/sisplan_simulado.html.
 """
 import os
 import sys
@@ -219,11 +219,6 @@ def test_navegador(grupo):
             assert r.cargar(fila("7801"), cab)[0] == "cargado" and not preguntas
             assert js(r, "eventos") == ["7801x1"]                      # ni el tacho, ni texto escrito en esos campos
             assert js(r, "$('tipo').value + $('deposito').value") == "[009] - VENDA LOJA ( SAIDA )[0002] - SALON 02"
-            for modo in ("persona", "tarde"):                          # lupa que ignora clics de programa, o recién cargada
-                r = sesion(modo)
-                assert r.cargar(fila("7801", 1), cab)[0] == "cargado" and not preguntas, modo
-                assert "BASURERO" not in js(r, "eventos")
-            assert any("no hizo nada" in t for t in r.traza)
             r = sesion("mascara")
             assert r.cargar(fila("7801", 1), cab)[0] == "cargado" and not preguntas
             js(r, "$('btnMenosOuMais').click()")                      # en estorno no carga nada
@@ -236,6 +231,15 @@ def test_navegador(grupo):
             r = sesion("suma")                                         # mismo código dos veces: Sisplan suma
             assert r.cargar(fila("7801", 1), cab)[0] == "cargado"
             assert r.cargar(fila("7801", 2), cab) == ("cargado", "se sumó a la fila que ya estaba") and not preguntas
+        elif grupo == "5":
+            r = sesion("lento")                                        # la ventana de cada lupa tarda en cerrarse
+            assert r.cargar(fila("7801", 1), cab)[0] == "cargado" and not preguntas
+        elif grupo == "4":
+            for modo in ("persona", "tarde"):                          # lupa que ignora clics de programa, o recién cargada
+                r = sesion(modo)
+                assert r.cargar(fila("7801", 1), cab)[0] == "cargado" and not preguntas, modo
+                assert "BASURERO" not in js(r, "eventos")
+            assert any("no hizo nada" in t for t in r.traza)
             r = sesion("sorda", resp=1)                                # no puede elegir: pide ayuda y no carga
             try:
                 r.cargar(fila("7801"), cab)
