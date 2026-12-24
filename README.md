@@ -8,6 +8,11 @@ App de Windows que toma el CSV de ventas con los **CDC** de las facturas electr�
 2. Ábrelo con doble clic. No necesita Python ni instalación.
    Windows SmartScreen puede avisar "aplicación no reconocida": elige *Más información → Ejecutar de todas formas*. Aparece porque el .exe no está firmado.
 
+### En Mac (Apple Silicon: M1 o posterior)
+1. Descarga `RPA_NY_STORE_Mac.zip`, ábrelo y pasa **RPA NY STORE** a *Aplicaciones*. Necesita Google Chrome.
+2. La primera vez, macOS la bloquea porque no está firmada. Intenta abrirla, ve a *Ajustes del Sistema → Privacidad y seguridad* y toca **Abrir igualmente**.
+3. En Mac la app avisa cuando hay una versión nueva, pero se descarga a mano.
+
 ### Actualizaciones
 Al abrirse, la app revisa si hay una Release más nueva. Si la hay, muestra las novedades y la instala con un clic: descarga el nuevo .exe, lo reemplaza y se reinicia. También puedes buscar a mano con **Buscar actualizaciones**.
 > La búsqueda usa la API pública de GitHub, así que **el repositorio debe ser público** para que funcione.

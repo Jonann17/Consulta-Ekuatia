@@ -28,8 +28,13 @@ def es_mas_nueva(remota: str, local: str = __version__) -> bool:
 
 
 def es_ejecutable() -> bool:
-    """True solo cuando corre como .exe generado por PyInstaller."""
+    """True solo cuando corre como app generada por PyInstaller."""
     return bool(getattr(sys, "frozen", False))
+
+
+def puede_instalar() -> bool:
+    """Reemplazarse sola, solo en Windows; en Mac se avisa y se descarga a mano."""
+    return es_ejecutable() and os.name == "nt"
 
 
 def buscar_actualizacion(timeout: int = 8) -> dict | None:

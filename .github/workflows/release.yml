@@ -14,12 +14,16 @@ on:
     tags: ["v*-*"]
   workflow_dispatch:
 
+# La versión para Mac (Apple Silicon) se arma aparte y se agrega a la misma Release.
 permissions:
   contents: write
 
 jobs:
   build:
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      existe: ${{ steps.ver.outputs.existe }}
     steps:
       - uses: actions/checkout@v4
 
@@ -85,3 +89,66 @@ jobs:
           v="v${{ steps.ver.outputs.version }}"
           gh release create "$v" dist/RPA_NY_STORE.exe \
             --target "$GITHUB_SHA" --title "RPA NY STORE $v" --generate-notes
+
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependencias
+        run: python -m pip install -r requirements.txt pyinstaller pillow
+
+      - name: Probar los robots en Chrome
+        run: |
+          python tests/test_core.py
+          NAVEGADOR=1 python tests/test_produto.py
+
+      - name: Compilar la app
+        run: |
+          python -m PyInstaller --noconfirm --windowed --name "RPA NY STORE" --collect-all selenium \
+            --icon assets/icono.png --osx-bundle-identifier py.nystore.rpa --add-data "assets:assets" app.py
+
+      - name: Comprobar que abre
+        run: |
+          app="dist/RPA NY STORE.app"
+          codesign --verify --deep "$app"
+          sm=$(find "$app" -type f -name selenium-manager -path "*macos*" | head -1)
+          "$sm" --browser chrome --output json
+          "$app/Contents/MacOS/RPA NY STORE" & pid=$!
+          sleep 15
+          kill -0 $pid
+          screencapture -x pantalla.png || true
+          kill $pid
+          ditto -c -k --keepParent "$app" RPA_NY_STORE_Mac.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RPA_NY_STORE-Mac
+          path: RPA_NY_STORE_Mac.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: captura-mac
+          path: pantalla.png
+          if-no-files-found: ignore
+
+  release-mac:
+    needs: [build, mac]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.build.outputs.existe == 'false')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: RPA_NY_STORE-Mac
+
+      - name: Agregar la app de Mac a la Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ETIQUETA: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v{0}', needs.build.outputs.version) }}
+        run: gh release upload "$ETIQUETA" RPA_NY_STORE_Mac.zip --clobber

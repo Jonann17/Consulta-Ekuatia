@@ -34,11 +34,20 @@ todos('table').forEach(function (t) {
 });
 return enc ? { enc: enc, filas: filas } : null;
 """
+# Campo «Pesquisar». Se marca al encontrarlo: al escribir, la página puede cambiarle el texto de ayuda.
 JS_PESQUISAR = _JS + r"""
 if (columna(titulos(document), 'CODIGO PRODUTO') < 0) return null;
-return todos('input').filter(function (x) { return visible(x) && /^PESQUISAR/.test(norm(x.placeholder)); })[0] ||
-       todos('input[type=search]').filter(visible)[0] || null;
-"""
+var es = todos('input:not([type]), input[type=text], input[type=search]').filter(function (x) {
+    return visible(x) && !x.disabled && !x.readOnly && !x.closest('td, th, .modal, [role=dialog]'); });
+var datos = function (x) { return norm([x.placeholder, x.title, x.getAttribute('aria-label'), x.id, x.name, x.className].join(' ')); };
+var el = es.filter(function (x) { return x.hasAttribute('data-rpa-pesquisar'); })[0] ||
+    es.filter(function (x) { return /^PESQUISAR/.test(norm(x.placeholder)); })[0] ||
+    es.filter(function (x) { return x.type === 'search'; })[0] ||
+    es.filter(function (x) { return arguments_[0] && norm(x.value) === norm(arguments_[0]); })[0] ||
+    es.filter(function (x) { return /PESQUIS|SEARCH|BUSCA/.test(datos(x)); })[0] || (es.length === 1 ? es[0] : null);
+if (el) el.setAttribute('data-rpa-pesquisar', '1');
+return el || null;
+""".replace("arguments_[0]", "previo").replace("var es =", "var previo = arguments[0], es =", 1)
 # Botón con el código en la fila del producto: abre el menú (Editar, Excluir, Gera Barras…).
 JS_CHIP = _JS + r"""
 var codigo = norm(arguments[0]), col = -1, celdas = [];
@@ -225,22 +234,45 @@ class CargaBarras(W.SalidaManual):
             return {}
         return self._buscar(JS_PRODUCTOS) or {}
 
-    def consultar(self, codigo: str) -> tuple[str, list[str], list[list[str]]]:
-        """(estado, encabezados, filas) de lo que muestra Sisplan al buscar ese código."""
+    _buscado = ""
+
+    def _escribir_busqueda(self, codigo: str) -> bool:
+        """Escribe el código en «Pesquisar». Sisplan busca solo: no hace falta Enter."""
+        from selenium.common.exceptions import WebDriverException
         from selenium.webdriver.common.keys import Keys
 
+        campo = lambda: self._buscar(JS_PESQUISAR, self._buscado)  # noqa: E731
+        quedo = lambda: ((campo() or None) and self.d.execute_script(  # noqa: E731
+            "return arguments[0].value.trim()", campo())) == codigo
+        for intento in range(3):
+            el = self._esperar(campo, 8)
+            if not el:
+                continue
+            try:
+                if intento < 2:
+                    self._clic(el)
+                    self.d.execute_script("arguments[0].select()", el)
+                    el.send_keys(Keys.DELETE)
+                    el.send_keys(codigo)
+                else:
+                    self.d.execute_script(W.JS_VALOR + "e.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));", el, codigo)
+                self._buscado = codigo
+                if self._esperar(quedo, 1.5):
+                    return True
+            except WebDriverException:  # la página redibujó el campo mientras se escribía
+                if self.cerrado():
+                    raise W.Detenido("Se cerró el navegador.") from None
+        return False
+
+    def consultar(self, codigo: str) -> tuple[str, list[str], list[list[str]]]:
+        """(estado, encabezados, filas) de lo que muestra Sisplan al buscar ese código."""
         self._esperar(lambda: self._leer())
         antes = self._leer().get("filas")
-        el = self._esperar(lambda: self._buscar(JS_PESQUISAR))
-        if not el:
-            raise W.Detenido("No encontré el campo «Pesquisar» en la pantalla Produto.")
-        self._clic(el)
-        self.d.execute_script("arguments[0].select()", el)
-        el.send_keys(Keys.DELETE)
-        el.send_keys(codigo)
-        if (el.get_property("value") or "").strip() != codigo:
-            self.d.execute_script(W.JS_VALOR, el, codigo)
-        el.send_keys(Keys.ENTER)
+        if not self._escribir_busqueda(codigo):
+            if self.preguntar(f"No pude escribir en «Pesquisar».\n\nEscribe tú {codigo} en ese campo de Sisplan y toca "
+                              "«Ya lo escribí». El robot sigue desde ahí.", ["Ya lo escribí", "Detener"]) != 0:
+                raise W.Detenido("Detenido por ti.")
+        self._buscado = codigo
 
         buscado, inicio, visto, desde = _norm(codigo), time.time(), None, time.time()
         while True:
@@ -350,6 +382,8 @@ class CargaBarras(W.SalidaManual):
             return "No coincide", "; ".join(p.avisos)
         self._cerrar_barras()
         for _ in range(2):  # si no aparece, se busca otra vez antes de darlo por perdido
+            if self._buscar(JS_CHIP, p.codigo):
+                break
             estado = self.consultar(p.codigo)[0]
             if self._esperar(lambda: self._buscar(JS_CHIP, p.codigo), 2):
                 break
