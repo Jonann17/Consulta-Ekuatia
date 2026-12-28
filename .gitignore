@@ -8,3 +8,4 @@ dist/
 *.p12
 *.pfx
 *.pem
+datos_exe.txt
