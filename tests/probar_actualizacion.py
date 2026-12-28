@@ -45,7 +45,8 @@ for _ in range(45):
 assert not anterior.exists(), "la versión nueva no arrancó"
 time.sleep(5)
 if mac:
-    vivos = subprocess.run(["pgrep", "-f", str(exe)], capture_output=True, text=True).stdout
+    # sin el acento de la carpeta: macOS lo guarda de otra forma y pgrep no lo encuentra
+    vivos = subprocess.run(["pgrep", "-fl", "de prueba/RPA NY STORE.app"], capture_output=True, text=True).stdout
 else:
     vivos = subprocess.run(["powershell", "-NoProfile", "-Command", "(Get-Process ConsultaEkuatia).MainWindowTitle"],
                            capture_output=True, text=True).stdout
