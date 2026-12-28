@@ -11,10 +11,10 @@ App de Windows que toma el CSV de ventas con los **CDC** de las facturas electr�
 ### En Mac (Apple Silicon: M1 o posterior)
 1. Descarga `RPA_NY_STORE_Mac.zip`, ábrelo y pasa **RPA NY STORE** a *Aplicaciones*. Necesita Google Chrome.
 2. La primera vez, macOS la bloquea porque no está firmada. Intenta abrirla, ve a *Ajustes del Sistema → Privacidad y seguridad* y toca **Abrir igualmente**.
-3. En Mac la app avisa cuando hay una versión nueva, pero se descarga a mano.
+3. Para que se actualice sola, tiene que estar en *Aplicaciones*.
 
 ### Actualizaciones
-Al abrirse, la app revisa si hay una Release más nueva. Si la hay, muestra las novedades y la instala con un clic: descarga el nuevo .exe, lo reemplaza y se reinicia. También puedes buscar a mano con **Buscar actualizaciones**.
+Al abrirse, la app revisa si hay una Release más nueva. Si la hay, muestra las novedades y la instala con un clic: descarga la nueva, reemplaza la anterior y se reinicia (en Windows y en Mac). La 1.3.1 y las anteriores no lograban reemplazarse: desde esas, descarga la nueva a mano una vez. También puedes buscar a mano con **Buscar actualizaciones**.
 > La búsqueda usa la API pública de GitHub, así que **el repositorio debe ser público** para que funcione.
 
 ## Uso

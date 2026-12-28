@@ -2099,6 +2099,7 @@ class Principal(QMainWindow):
         self.upd.listo.connect(self._instalar)
         self.upd.error.connect(self._error_update)
         if updater.es_ejecutable():
+            threading.Thread(target=updater.limpiar, daemon=True).start()
             self._buscar_update(True)
 
     def abrir(self, clase):
@@ -2141,7 +2142,8 @@ class Principal(QMainWindow):
             return
         if not info["url"] or not updater.puede_instalar():
             QMessageBox.information(self, NOMBRE, f"Hay una versión nueva v{info['version']}.\n"
-                                                  f"Descárgala en:\n{info['pagina']}")
+                                                  f"Descárgala en:\n{info['pagina']}" +
+                                    ("\n\nPara que se actualice sola, pasa la app a Aplicaciones." if updater.MAC else ""))
             return
         notas = info["notas"][:800] or "(sin notas)"
         r = QMessageBox.question(self, NOMBRE, f"Hay una versión nueva: v{info['version']} (tienes v{__version__}).\n\n"
@@ -2157,13 +2159,22 @@ class Principal(QMainWindow):
                 def prog(h, t):
                     if t:
                         self.upd.descarga.emit(h * 100 // t)
-                self.upd.listo.emit(updater.descargar(info["url"], prog))
+                self.upd.listo.emit(updater.descargar(info["url"], prog, info["sha256"]))
             except Exception as e:  # noqa: BLE001
                 self.upd.error.emit(str(e))
         threading.Thread(target=tarea, daemon=True).start()
 
     def _instalar(self, ruta):
-        updater.instalar_y_reiniciar(ruta)
+        self.l_version.setText(f"Versión {__version__}")
+        if self._ocupada():
+            QMessageBox.warning(self, NOMBRE, "Hay un proceso en curso, así que no actualicé. Cuando termine, toca «Buscar actualizaciones».")
+            return
+        try:
+            updater.instalar_y_reiniciar(ruta)
+        except Exception as e:  # noqa: BLE001 - la versión actual sigue en su lugar
+            QMessageBox.critical(self, NOMBRE, f"No pude instalar la actualización: {str(e)[:300]}\n\nDescárgala a mano en:\n"
+                                               f"https://github.com/{updater.REPO}/releases/latest")
+            return
         QApplication.quit()
 
     def _error_update(self, msg):
@@ -2172,6 +2183,9 @@ class Principal(QMainWindow):
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--instalar" and updater.es_ejecutable():  # prueba del actualizador
+        updater.instalar_y_reiniciar(sys.argv[2])
+        return
     app = QApplication(sys.argv)
     app.setApplicationName(NOMBRE)
     tema.aplicar(app)
