@@ -65,6 +65,11 @@ jobs:
       - name: Compilar .exe
         run: python -m PyInstaller --noconfirm --onefile --windowed --name RPA_NY_STORE --collect-all selenium --icon assets/icono.ico --add-data "assets;assets" app.py
 
+      - name: Probar que se actualiza sola
+        env:
+          PYTHONUTF8: "1"
+        run: python tests/probar_actualizacion.py dist/RPA_NY_STORE.exe dist/RPA_NY_STORE.exe
+
       - uses: actions/upload-artifact@v4
         with:
           name: RPA_NY_STORE-${{ steps.ver.outputs.version }}
@@ -125,6 +130,9 @@ jobs:
           screencapture -x pantalla.png || true
           kill $pid
           ditto -c -k --keepParent "$app" RPA_NY_STORE_Mac.zip
+
+      - name: Probar que se actualiza sola
+        run: python tests/probar_actualizacion.py "dist/RPA NY STORE.app" RPA_NY_STORE_Mac.zip
 
       - uses: actions/upload-artifact@v4
         with:

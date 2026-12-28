@@ -231,6 +231,22 @@ def test_navegador(grupo):
             r = sesion("suma")                                         # mismo código dos veces: Sisplan suma
             assert r.cargar(fila("7801", 1), cab)[0] == "cargado"
             assert r.cargar(fila("7801", 2), cab) == ("cargado", "se sumó a la fila que ya estaba") and not preguntas
+        elif grupo == "6":
+            for modo in ("", "enter"):                                 # sale de Documento con el teclado: Sisplan da el LANCTO
+                r = sesion(modo)
+                assert r.cargar(fila("7801", 1), cab)[0] == "cargado"
+                r.revisar_lancamento()
+                assert js(r, "$('txtLancamento').value") == "9001" and not preguntas, modo
+            r = sesion("sinlanc", resp=1)                              # no lo da: avisa con una sola fila y no lo inventa
+            assert r.cargar(fila("7801", 1), cab)[0] == "cargado" and not preguntas
+            try:
+                r.revisar_lancamento()
+                raise AssertionError("debía detenerse")
+            except S.Detenido as e:
+                assert "LANCTO" in str(e) and js(r, "$('txtLancamento').value") == ""
+            ruta = Path(r.diagnostico(tempfile.mkdtemp()))
+            texto = (ruta / "lancamento_1.txt").read_text(encoding="utf-8")
+            assert "VACIO" in texto and "keydown #doc Tab" in texto and "--- script" in texto and "555" not in texto
         elif grupo == "5":
             r = sesion("lento")                                        # la ventana de cada lupa tarda en cerrarse
             assert r.cargar(fila("7801", 1), cab)[0] == "cargado" and not preguntas

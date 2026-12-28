@@ -72,6 +72,27 @@ def test_todo():
     except RuntimeError as e:
         assert "no encontrado" in str(e)
 
+    with tempfile.TemporaryDirectory() as d:  # si no se puede poner la nueva, vuelve la anterior
+        actual, nueva = Path(d) / "Mi app.exe", Path(d) / "x.exe"
+        actual.write_text("1")
+        nueva.write_text("2")
+        mac, updater.MAC = updater.MAC, False
+        updater.reemplazar(str(nueva), actual)
+        assert actual.read_text() == "2" and (Path(d) / "Mi app.anterior.exe").read_text() == "1"
+        real = updater._renombrar
+
+        def falla(a, b):
+            if ".nueva" in a.name:
+                raise PermissionError("tomado")
+            real(a, b)
+        updater._renombrar = falla
+        nueva.write_text("3")
+        try:
+            updater.reemplazar(str(nueva), actual)
+            raise AssertionError("debía fallar")
+        except PermissionError:
+            assert actual.read_text() == "2" and not (Path(d) / "Mi app.nueva.exe").exists()
+        updater._renombrar, updater.MAC = real, mac
     assert updater.es_mas_nueva("v1.0.10", "1.0.9") and not updater.es_mas_nueva("v1.0.0", "1.0.0")
 
 
