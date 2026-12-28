@@ -398,13 +398,48 @@ return null;
 
 JS_VENTANA = _JS + "return todos('#pesquisaModal, .modal.show').some(visible);"
 
+# «Lançamento» (LANCTO): número interno que Sisplan pone solo en un campo oculto y exige al tocar «Gravar».
+# El robot nunca lo escribe: un número inventado podría pisar otro movimiento.
+JS_LANCAMENTO = "var e = document.getElementById('txtLancamento'); return e ? [e.value.trim()] : null;"
+
+# Anota qué parte de la página completa ese campo y qué se tocó antes, para el diagnóstico (sin los textos escritos).
+JS_VIGILAR = r"""
+var e = document.getElementById('txtLancamento');
+if (!e || window.__rpa) return !!e;
+var log = window.__rpa = [], t0 = Date.now(), nota = function (x) { if (log.length < 400) log.push(((Date.now() - t0) / 1000).toFixed(1) + 's ' + x); };
+['keydown', 'change', 'focusout', 'click'].forEach(function (n) { document.addEventListener(n, function (ev) {
+    var x = ev.target.closest ? ev.target.closest('[id]') : null;
+    nota(n + ' #' + (x ? x.id : '?') + (n === 'keydown' && ev.key.length > 1 ? ' ' + ev.key : '') + (ev.isTrusted ? '' : ' (robot)'));
+}, true); });
+var p = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+Object.defineProperty(e, 'value', { configurable: true, enumerable: true, get: function () { return p.get.call(e); }, set: function (v) {
+    nota('LANCAMENTO ' + (v ? 'completado' : 'vaciado') + ' por:\n' + String(new Error().stack).split('\n').slice(2, 9).join('\n')); p.set.call(e, v); } });
+return true;
+"""
+
+# Trozos del código de la página (ya cargado en el navegador) que hablan de ese campo.
+JS_CODIGO = r"""
+var fin = arguments[arguments.length - 1], out = (window.__rpa || []).slice(), re = /txtLancamento|LANCTO/g;
+var e = document.getElementById('txtLancamento');
+if (!e) return fin('');
+out.unshift('txtLancamento: ' + (e.value ? 'completo' : 'VACIO'));
+var corta = function (n, s) { var m, k = 0, hasta = -1; re.lastIndex = 0;
+    while ((m = re.exec(s)) && k < 25) { if (m.index < hasta) continue; k++; hasta = m.index + 700;
+        out.push('--- ' + n + ' @' + m.index + '\n' + s.slice(Math.max(0, m.index - 700), hasta)); } };
+var srcs = [];
+Array.from(document.scripts).forEach(function (s, i) { if (!s.src) corta('script ' + i, s.textContent);
+    else if (new URL(s.src).origin === location.origin) srcs.push(s.src); });
+Promise.all(srcs.map(function (u) { return fetch(u, { cache: 'force-cache' }).then(function (r) { return r.text(); })
+    .then(function (s) { corta(u, s); }).catch(function () {}); })).then(function () { fin(out.join('\n')); });
+"""
+
 # Qué hace la página al tocar cada lupa (código de Sisplan, sin datos), para el diagnóstico.
 JS_EVENTOS = r"""
 var out = ['scripts: ' + Array.from(document.scripts).map(function (s) { return s.src; }).filter(Boolean).join('\n  ')];
 var $ = window.jQuery;
 if (!$ || !$._data) return out.join('\n');
 [['document', document], ['body', document.body]].concat(Array.from(document.querySelectorAll(
-    '#btnFuncionario, #btnTipoSaida, #btnDeposito, #txtBarra, #txtQuantidade')).map(function (e) { return ['#' + e.id, e]; }))
+    '#txtDocumento, #txtDataMovimentoSaida, #btnFuncionario, #btnTipoSaida, #btnDeposito, #txtBarra, #txtQuantidade, #btnConfirmar')).map(function (e) { return ['#' + e.id, e]; }))
 .forEach(function (par) {
     var evs = $._data(par[1], 'events') || {};
     Object.keys(evs).forEach(function (n) { evs[n].forEach(function (h) {
@@ -474,6 +509,8 @@ class SalidaManual:
         self.espera = espera
         self.traza: list[str] = []  # qué funcionó al abrir cada lupa; va en el diagnóstico
         self._marco: tuple = ()
+        self._sin_lancamento = False  # ya se intentó todo y sigue vacío
+        self._lancamento_visto = False  # la persona ya decidió seguir
 
     # ---------------------------------------------------------- navegador
     def _ir(self, marco: tuple) -> bool:
@@ -694,18 +731,65 @@ class SalidaManual:
 
     def cabecera(self, c: Cabecera):
         """Completa lo que falte. Se repasa antes de cada fila por si Sisplan limpia algún campo."""
+        self._buscar(JS_VIGILAR)
         if self._valor("Documento") != c.documento:
             self._escribir("Documento", c.documento)
+            self._tecla("Documento", "TAB")
         fecha = c.fecha.isoformat()
         el = self._campo("Data movimento")
         if el.get_property("value") != fecha:
             self.d.execute_script(JS_VALOR, el, fecha)
+            self._tecla("Data movimento", "TAB")
             if self._campo("Data movimento").get_property("value") != fecha:
                 raise Detenido("Sisplan no aceptó la fecha del movimiento.")
         self._elegir("Funcionário", c.funcionario, "GERAL" if c.funcionario == FUNCIONARIO else "")
         self._elegir("Tipo saída", c.tipo, TIPOS_SAIDA.get(c.tipo, ""))
         self._elegir("Depósito", c.deposito, DEPOSITOS.get(c.deposito, ""))
+        self._pedir_lancamento(c)
 
+    def _tecla(self, rotulo: str, tecla: str):
+        """Sale del campo como una persona, con el teclado."""
+        from selenium.common.exceptions import WebDriverException
+        from selenium.webdriver.common.keys import Keys
+
+        el = self._campo(rotulo)
+        try:
+            self.d.execute_script("arguments[0].focus()", el)
+            el.send_keys(getattr(Keys, tecla))
+        except WebDriverException as e:
+            if self.cerrado():
+                raise Detenido("Se cerró el navegador.") from None
+            self.traza.append(f"{rotulo}: {tecla} falló: {str(e).splitlines()[0][:200]}")
+        self._esperar(lambda: not self._buscar(JS_AVISO), 8)
+
+    def _falta_lancamento(self) -> bool:
+        r = self._buscar(JS_LANCAMENTO)
+        return bool(r) and not r[0]
+
+    def _pedir_lancamento(self, c: Cabecera):
+        """Hace que Sisplan complete su número interno, volviendo a pasar por «Documento»."""
+        if self._sin_lancamento or self._esperar(lambda: not self._falta_lancamento(), 2):
+            return
+        for tecla in ("TAB", "ENTER"):
+            self._escribir("Documento", c.documento)
+            self._tecla("Documento", tecla)
+            ok = self._esperar(lambda: not self._falta_lancamento(), 2)
+            self.traza.append(f"Lançamento: {tecla} en Documento {'lo completó' if ok else 'no hizo nada'}")
+            if ok:
+                return
+        self._sin_lancamento = True
+
+    def revisar_lancamento(self):
+        """Después de cargar una fila: si el número interno sigue vacío, avisa antes de cargar las demás."""
+        if self._lancamento_visto or self._esperar(lambda: not self._falta_lancamento(), 3):
+            return
+        self.traza.append("Lançamento: vacío después de cargar una fila")
+        if self.preguntar(
+                "Falta el número interno de Sisplan (LANCTO). Con ese dato vacío, «Gravar» puede dar error, así que paré antes de "
+                "cargar más filas.\n\nToca «Gravar» en Sisplan con lo que ya está en la lista. Si guardó bien, toca «Guardó bien».",
+                ["Guardó bien", "Dio error: detener"]) != 0:
+            raise Detenido("Sisplan no completó su número interno (LANCTO). La fila quedó en la lista, sin guardar.")
+        self._lancamento_visto = True
     # -------------------------------------------------------------- filas
     def lista(self) -> dict:
         r = self._buscar(JS_LISTA)
@@ -824,6 +908,9 @@ class SalidaManual:
                 (destino / f"marco_{n}.html").write_text(html, encoding="utf-8")
                 try:
                     (destino / f"eventos_{n}.txt").write_text(self.d.execute_script(JS_EVENTOS), encoding="utf-8")
+                    codigo = self.d.execute_async_script(JS_CODIGO)
+                    if codigo:
+                        (destino / f"lancamento_{n}.txt").write_text(codigo, encoding="utf-8")
                 except WebDriverException:
                     pass
         (destino / "pasos.txt").write_text("\n".join(self.traza), encoding="utf-8")

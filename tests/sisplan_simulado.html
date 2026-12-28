@@ -63,7 +63,7 @@ addEventListener('DOMContentLoaded', () => {
   const raro = modo === 'divs';  // lupa y tacho como íconos, lista sin <table>
   const lupa = (id, r) => raro ? `<div class=form-group><label>${r} *</label><div style="display:flex"><input id=${id} placeholder="${r}" onkeydown="eventos.push('ESCRIBIO')"><span data-l=${id} style="padding:6px"><i class="fa fa-search">o</i></span><span data-x=${id} style="padding:6px"><i class="fa fa-trash">x</i></span></div></div>` : `<div class=form-group><label>${r} *</label><div><input id=${id} placeholder="${r}"><button class="btn bg-danger" id="${{ tipo: 'btnTipoSaida', deposito: 'btnDeposito', funcionario: 'btnFuncionario' }[id] || ''}" data-l=${id}>&#128269;</button><button class="btn bg-danger" data-x=${id}>x</button></div></div>`;
   document.body.innerHTML = `<h1>Saída Manual (Produto)</h1>
-    <div class=form-group><label>Documento *</label><input id=doc placeholder=Documento></div>
+    <div class=form-group><label>Documento *</label><input id=doc placeholder=Documento><div style="display:none"><input id=txtLancamento></div></div>
     <div class=form-group><label>Data movimento *</label><input type=date id=fecha value="2026-12-22"></div>
     ${lupa('funcionario', 'Funcionário')}${lupa('tipo', 'Tipo saída')}${lupa('deposito', 'Depósito')}${lupa('produto', 'Produto')}
     <div style="display:flex"><div><label>Quantidade</label><input id=qt value=1></div>
@@ -72,6 +72,8 @@ addEventListener('DOMContentLoaded', () => {
       .join('')}</tr></thead><tbody id=tb></tbody></table><div id=pie></div></div><div id=pesquisaModal class=modal></div>
     <div id=sw class=swal2-popup style="display:none"><span></span><button>OK</button></div>`;
   $('tipo').value = '[001] - ACERTO';
+  // el número interno se pide al salir de Documento con el teclado, y nunca en «sinlanc»
+  $('doc').addEventListener('keydown', ev => { if (ev.key === (modo === 'enter' ? 'Enter' : 'Tab') && $('doc').value && modo !== 'sinlanc') setTimeout(() => $('txtLancamento').value = '9001', 300); });
   window.items = []; window.eventos = [];
   const pinta = () => { $('tb').innerHTML = items.length ? items.slice(0, 10).map(r => `<tr>${r.map(c => `<td>${c}</td>`).join('')}</tr>`).join('')
       : '<tr><td colspan=11>Nenhum registro encontrado</td></tr>'; $('pie').textContent = items.length ? items.length + ' registros' : ''; };

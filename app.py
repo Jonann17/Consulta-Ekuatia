@@ -1845,6 +1845,8 @@ class VentanaSisplan(Emergentes, QMainWindow):
                 s.progreso.emit(n, len(filas))
                 if self.cancelar.is_set():
                     raise sisplan_web.Detenido("Detenido por ti.")
+                if estado == "cargado":
+                    self.robot.revisar_lancamento()
             s.fin.emit("")
         except (sisplan_web.Detenido, core.DetenerProceso) as e:
             s.fin.emit(str(e) + self._diagnostico(str(e)))
